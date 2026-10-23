@@ -1,0 +1,28 @@
+FreeBindCraft MetalJAX 0.11.9+fbc1
+
+MetalJAX is copyright its upstream contributors, originally authored by Oleg
+Eterevsky, and is distributed under Apache-2.0 (see LICENSE).
+Upstream: https://github.com/eterevsky/metaljax
+Frozen upstream base: 7546eb93aa60c6570efdca95836276d03fe70a94
+FreeBindCraft fork: https://github.com/cytokineking/metaljax
+
+FreeBindCraft modified plugin-native/metal/metal_lowering.cc and
+plugin-native/runtime/control.cc to retain proven static nested-loop trip
+counts during MLX tracing and improve failure diagnostics; it added
+ tests/test_nested_counted.py and changed the package version and release
+metadata. These changes preserve the existing memory governor, per-loop
+recovery and numerical operations.
+
+The wheel bundles unchanged privately named MLX 0.32.0 runtime libraries and
+mlx.metallib from the upstream MetalJAX 0.11.9 wheel. MLX is copyright (c) 2023
+Apple Inc. and is distributed under the MIT license in LICENSES/MLX-MIT.txt.
+The upstream VENDOR_STAMP is retained verbatim. Its MLX source stamp names
+661b2e38, which was unavailable in the inspected public fork. The SDK headers
+used to build our plugin were reconstructed from public MLX base
+651c39cd3d26d0a62587ca639a52ea1efa4b8186 and the upstream MetalJAX patches
+0004 through 0007; this does not rebuild the MLX runtime.
+
+The native plugin incorporates XLA/PJRT code from OpenXLA, distributed under
+Apache-2.0. Exact XLA source, bundled third-party license files, SDK inputs,
+build recipe, checksums and provenance accompany this versioned release.
+XLA revision: 91888df6ce85102c30220e41d952065925e10886

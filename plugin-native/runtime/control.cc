@@ -607,6 +607,8 @@ class BodyRunner {
       const std::vector<mx::array>& vals) {
     bool resource_limit = false;
     std::exception_ptr err;
+    std::string failure;
+    const char* phase = "call";
     try {
       std::vector<mx::array> flat(vals);
       flat.insert(flat.end(), caps_.begin(), caps_.end());
@@ -622,6 +624,7 @@ class BodyRunner {
         // generate kernels for reports itself. Synchronous (not
         // async_eval) — a Metal build error raised on a worker thread
         // aborts the process.
+        phase = "eval";
         mx::eval(out);
         probe_ = false;
       }
@@ -631,6 +634,7 @@ class BodyRunner {
       if (is_oom(ex)) throw;   // the governor's refusal: see run_recovering
       resource_limit = is_resource_limit(ex);
       err = std::current_exception();
+      failure = ex.what();
     }
     // Recovery OUTSIDE the handler: the failed attempt's arrays must be
     // gone before anything tries to allocate again (the C++ analogue of
@@ -653,7 +657,12 @@ class BodyRunner {
       return std::nullopt;
     }
     if (!compiled_) std::rethrow_exception(err);
-    debug_print("compiled while body failed; retrying eagerly");
+    debug_print("compiled while body failed; retrying eagerly: phase=" +
+                std::string(phase) + " repeat=" + std::to_string(repeat_) +
+                " ops=" + std::to_string(body_->num_ops()) +
+                " slots=" + std::to_string(body_->num_slots()) +
+                " args=" + std::to_string(body_->num_args()) +
+                " error=" + failure);
     body_->drop_compiled();
     bind();
     return std::nullopt;
@@ -1019,25 +1028,19 @@ void Program::run_while(const Entry& e,
 
   std::vector<mx::array> vals;
   if (counted) {
-    int64_t n;
-    if (bound_kind == 0) {
-      n = bound;
-    } else if (bound_kind == 1) {
-      n = item_int(ins[static_cast<size_t>(bound)]);
-    } else {
-      n = item_int(cond_caps[static_cast<size_t>(bound)]);
-    }
-    const int64_t start = item_int(ins[static_cast<size_t>(k)]);
-    const int64_t trip = std::max<int64_t>(n - start, 0);
     if (in_trace) {
-      // An enclosing mx::compile is tracing us: inline the iterations
-      // into that graph. Past 64 of them the trace holds more
-      // intermediates than Metal's buffer budget allows, and the answer
-      // is the same as the Python engine's -- abort, and let the caller
-      // fall back to the eager path (run_recovering does that here).
-      // The lowering's `WhileTraceable` carries the same bound
-      // (metal_lowering.cc kUnrollMax), so a body it let compile never
-      // reaches this throw; keep the two numbers together.
+      // Lowering proved this count from the original StableHLO constants,
+      // using the same StaticStart/AnalyzeCounted proof as WhileTraceable.
+      // The initial counter can be hoisted into an enclosing body's
+      // captures: mx::compile replaces even those constants with tracers,
+      // so item_int on the carries here tries to evaluate a tracer and
+      // permanently retires an otherwise compilable enclosing body.
+      // Never read a device value while constructing a compiled graph.
+      const int64_t trip = at.size() > 13 ? at[13] : -1;
+      if (trip < 0)
+        throw std::runtime_error(
+            "metaljax: counted loop has no proven static trip count inside a trace");
+      // Keep this limit in step with lowering's kUnrollMax.
       if (trip > 64)
         throw std::runtime_error(
             "metaljax: refusing to unroll trip=" + std::to_string(trip) +
@@ -1049,6 +1052,16 @@ void Program::run_while(const Entry& e,
       write_results(e, env, vals);
       return;
     }
+    int64_t n;
+    if (bound_kind == 0) {
+      n = bound;
+    } else if (bound_kind == 1) {
+      n = item_int(ins[static_cast<size_t>(bound)]);
+    } else {
+      n = item_int(cond_caps[static_cast<size_t>(bound)]);
+    }
+    const int64_t start = item_int(ins[static_cast<size_t>(k)]);
+    const int64_t trip = std::max<int64_t>(n - start, 0);
     // Eager loop. Chained replays are expensive (a compiled call
     // evaluates its inputs), so unroll as many iterations as the trace
     // budget allows into each compiled chunk and replay trip/K chunks

@@ -7335,6 +7335,15 @@ absl::Status Lowering::LowerWhile(mlir::Operation* op) {
     std::fflush(stderr);
   }
 
+  // Preserve the proof used by WhileTraceable. At runtime these constants
+  // may be captures of an enclosing compiled body and therefore tracers;
+  // reading them back to recover the trip count is forbidden inside a trace.
+  // -1 means unknown. The eager path still reads its actual carries/bound.
+  std::optional<int64_t> static_trip;
+  if (is_counted && bound_kind == 0) {
+    std::optional<int64_t> start = StaticStart(op, k);
+    if (start.has_value()) static_trip = std::max<int64_t>(bound - *start, 0);
+  }
   std::vector<int64_t> attrs{ncarry,
                              static_cast<int64_t>(cond.caps.size()),
                              static_cast<int64_t>(body.caps.size()),
@@ -7347,7 +7356,8 @@ absl::Status Lowering::LowerWhile(mlir::Operation* op) {
                              chunkable,
                              kmax,
                              body_compile_max,
-                             real_bytes};
+                             real_bytes,
+                             static_trip.value_or(-1)};
 
   std::vector<int> ins;
   for (mlir::Value v : op->getOperands()) {
@@ -7380,11 +7390,6 @@ absl::Status Lowering::LowerWhile(mlir::Operation* op) {
   // very often main's own argument, so which of the two it is decides whether
   // the result may alias one.  A statically counted loop answers that here;
   // anything else is charged both.
-  std::optional<int64_t> static_trip;
-  if (is_counted && bound_kind == 0) {
-    std::optional<int64_t> start = StaticStart(op, k);
-    if (start.has_value()) static_trip = std::max<int64_t>(bound - *start, 0);
-  }
   for (int64_t j = 0; j < ncarry; j++) {
     // With no interpreted fallback the kernel is the only thing that runs, and
     // the only carry it can hand back untouched is one it classified as
