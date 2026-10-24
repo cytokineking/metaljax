@@ -1,4 +1,4 @@
-"""Differential tests of the opt-in bounded Evoformer forward/backward path.
+"""Differential tests of the default bounded Evoformer forward/backward path.
 
 Run against the development wheel. Each arm is a fresh process; enabled tests
 must demonstrate recognition and successful execution, not a silent fallback.
@@ -158,17 +158,26 @@ def test_kernels_execute_without_retirement(comparisons):
 if __name__=='__main__' and sys.argv[1:2]==['--worker']:_worker(Path(sys.argv[2]))
 
 
-def test_unset_attention_remains_off(tmp_path, comparisons):
+def test_unset_attention_is_enabled_and_exact(tmp_path, comparisons):
     env = dict(os.environ, JAX_PLATFORMS='metal', METALJAX_DEBUG='1', METALJAX_MATMUL_PRECISION='high')
     env.pop('METALJAX_EVO_ATTN', None)
     destination = tmp_path/'unset.npz'
     p = subprocess.run([sys.executable, __file__, '--worker', str(destination)], env=env, capture_output=True, text=True, timeout=180)
     (tmp_path/'worker.log').write_text(p.stdout+p.stderr)
     assert p.returncode == 0, p.stderr[-8000:]
-    assert not re.search(r'evo-attn: (?:forward|backward)=[1-9]', p.stderr)
     _, reports = comparisons
-    with np.load(reports[0][0]) as off, np.load(destination) as default:
-        assert off.files == default.files
+    census = r'evo-attn: forward=(\d+) backward=(\d+)'
+    explicit = re.findall(census, reports[1][1])
+    assert any(int(f) and int(b) for f, b in explicit)
+    assert re.findall(census, p.stderr) == explicit
+    for failure in ['no fused tape', 'compiled native tape failed', 'compiled body failed']:
+        assert failure not in p.stderr
+    with np.load(reports[0][0]) as off, np.load(reports[1][0]) as on, np.load(destination) as default:
+        assert off.files == on.files == default.files
         for key in off.files:
             assert off[key].dtype == default[key].dtype and off[key].shape == default[key].shape
-            assert off[key].tobytes() == default[key].tobytes(), key
+            assert on[key].tobytes() == default[key].tobytes(), key
+            if key.startswith('nonfinite_'):
+                np.testing.assert_array_equal(default[key], off[key], err_msg=key)
+            else:
+                assert off[key].tobytes() == default[key].tobytes(), key

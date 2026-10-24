@@ -412,7 +412,7 @@ void ExtendLogits(RewritePlan* plan) {
 }  // namespace
 void AnalyzeEvoAttention(mlir::func::FuncOp fn, RewritePlan* plan) {
   const char* enable = std::getenv("METALJAX_EVO_ATTN");
-  if (!enable || std::string(enable) != "1") return;
+  if (enable && std::string(enable) != "1") return;
   plan->rebuild();
   llvm::DenseMap<mlir::Value, mlir::Value> fwd;
   size_t nf = 0, nb = 0;
