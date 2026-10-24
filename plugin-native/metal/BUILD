@@ -82,6 +82,7 @@ cc_library(
 cc_library(
     name = "metal_recognize",
     srcs = [
+        "metal_evo_attention.cc",
         "metal_gdn.cc",
         "metal_mla.cc",
         "metal_moe.cc",

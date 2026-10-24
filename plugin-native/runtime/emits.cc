@@ -13,6 +13,7 @@
 
 #include "gdn.h"
 #include "mla.h"
+#include "evo_attention.h"
 
 #include <algorithm>
 #include <optional>
@@ -164,6 +165,12 @@ bool Program::step_emit(const Entry& e,
       break;
     }
 
+    case kEvoAttentionForward: {
+      auto out=EvoAttentionForward(at[0]?std::vector<mx::array>{in(0),in(1),in(2)}:std::vector<mx::array>{in(0)},at[0]);for(size_t i=0;i<out.size();++i)env[e.outs[i]]=out[i];break;
+    }
+    case kEvoAttentionBackward: {
+      env[e.outs[0]]=EvoAttentionBackward(at[0]?std::vector<mx::array>{in(0),in(1),in(2),in(3),in(4),in(5),in(6)}:std::vector<mx::array>{in(0),in(1),in(2),in(3)},at[0]);break;
+    }
     case kSdpa: {
       // metaljax.sdpa.emit. attrs [q_rec, k_rec, v_rec, dtype, out_dtype,
       //   masks (0/1/2), mask_rec, (mask2_rec), sinks?, sink_rec,

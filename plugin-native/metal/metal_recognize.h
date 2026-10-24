@@ -521,6 +521,14 @@ struct MlaMatch {
 // The fused-vs-literal difference is 1 bf16 ULP for the keras families and 2
 // for gemma's (whose chain rounds the mean to bf16, making the kernel the
 // more accurate side); both measured, see metal_norm.cc.
+struct EvoAttentionMatch {
+  bool logits=false;
+  mlir::Operation* root=nullptr;
+  int kind=0;
+  std::vector<mlir::Value> inputs,outputs;
+  std::vector<mlir::Operation*> ops;
+};
+
 struct RmsNormMatch {
   // The transpose (maxtext's dot form), multiply (broadcast weight apply, or
   // the bare normalize when there is no weight), or convert (keras' downcast)
@@ -710,6 +718,7 @@ struct RewritePlan {
   std::vector<std::unique_ptr<StackedPackMatch>> stacked_pack;
   std::vector<std::unique_ptr<MlaMatch>> mla;
   std::vector<std::unique_ptr<GdnMatch>> gdn;
+  std::vector<std::unique_ptr<EvoAttentionMatch>> evo_attention;
   std::vector<std::unique_ptr<RmsNormMatch>> norm;
   std::vector<std::unique_ptr<RopeMatch>> rope;
   std::vector<std::unique_ptr<ProjPackMatch>> proj;
@@ -727,6 +736,7 @@ struct RewritePlan {
   llvm::DenseMap<mlir::Operation*, StackedPackMatch*> stacked_pack_roots;
   llvm::DenseMap<mlir::Operation*, MlaMatch*> mla_roots;
   llvm::DenseMap<mlir::Operation*, GdnMatch*> gdn_roots;
+  llvm::DenseMap<mlir::Operation*, EvoAttentionMatch*> evo_roots;
   llvm::DenseMap<mlir::Operation*, RmsNormMatch*> norm_roots;
   llvm::DenseMap<mlir::Operation*, RopeMatch*> rope_roots;
   llvm::DenseMap<mlir::Operation*, ProjPackMatch*> proj_roots;  // roots[0]
@@ -747,7 +757,7 @@ struct RewritePlan {
     return qmm_roots.empty() && sdpa_roots.empty() && moe_roots.empty() &&
            ragged_roots.empty() && stacked_roots.empty() &&
            stacked_pack_roots.empty() &&
-           mla_roots.empty() && gdn_roots.empty() && norm_roots.empty() &&
+           mla_roots.empty() && gdn_roots.empty() && evo_roots.empty() && norm_roots.empty() &&
            rope_roots.empty() && proj_roots.empty();
   }
   // Recompute `skip` and the root maps from the matches that are still live.
@@ -853,6 +863,7 @@ void AnalyzeGdn(mlir::func::FuncOp fn, RewritePlan* plan);
 
 // The RMS norms (metal_norm.cc).  Runs LAST; roots at the weight-apply
 // transpose.  Purely structural.  METALJAX_NORM=0 disables it.
+void AnalyzeEvoAttention(mlir::func::FuncOp fn, RewritePlan* plan);
 void AnalyzeNorm(mlir::func::FuncOp fn, RewritePlan* plan);
 
 // The rotate-half rope applies (metal_rope.cc).  Runs AFTER the norms, and

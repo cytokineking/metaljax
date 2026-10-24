@@ -166,6 +166,7 @@ enum Op : int {
   // kernel, `kv_update` is one `mx::slice_update` on the chain, and
   // `depends` orders the chain after the readers of its previous state.
   kKvStarts, kKvUpdate, kDepends,
+  kEvoAttentionForward,kEvoAttentionBackward,
   // M5b: a counted loop msl_scan planned into one generated Metal kernel,
   // and a site where the handler computes on the HOST. Both were lowered by
   // src/metaljax/tape.py; the pseudo-names below are how it asked for them.

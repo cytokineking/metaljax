@@ -2459,6 +2459,7 @@ void RewritePlan::rebuild() {
   mla_roots.clear();
   gdn_roots.clear();
   norm_roots.clear();
+  evo_roots.clear();
   rope_roots.clear();
   proj_roots.clear();
   for (const auto& m : qmm) {
@@ -2503,6 +2504,10 @@ void RewritePlan::rebuild() {
     // defining op is absorbed like any other.
     gdn_roots[m->root] = m.get();
     for (mlir::Operation* o : m->ops) skip.insert(o);
+  }
+  for (const auto& m : evo_attention) {
+    evo_roots[m->root]=m.get();
+    for(auto*o:m->ops)if(o!=m->root)skip.insert(o);
   }
   for (const auto& m : norm) {
     norm_roots[m->root] = m.get();

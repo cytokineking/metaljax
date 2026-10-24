@@ -146,6 +146,8 @@ const NamedOp kOpNames[] = {
     // emit simply does not offer it, and tape.py declined the program —
     // which is why there is no version negotiation anywhere else.
     {"metaljax.qmm", kQmm},
+    {"metaljax.evo_attn_fwd",kEvoAttentionForward},
+    {"metaljax.evo_attn_bwd",kEvoAttentionBackward},
     {"metaljax.sdpa", kSdpa},
     {"metaljax.sdpa.mask", kSdpaMask},
     {"metaljax.moe.eidx", kMoeEIdx},
