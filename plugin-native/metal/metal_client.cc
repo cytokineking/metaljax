@@ -474,6 +474,9 @@ __attribute__((visibility("default"))) size_t metaljax_get_active_memory() {
 __attribute__((visibility("default"))) size_t metaljax_get_peak_memory() {
   return mx::get_peak_memory();
 }
+__attribute__((visibility("default"))) uint32_t metaljax_fbc_kernels_abi() {
+  return 1u;
+}
 }
 
 // ------------------------------------------------------------------ client

@@ -14,3 +14,8 @@
 # what this plugin promises the process it is loaded into.
 _GetPjrtApi
 _metaljax_native_set_callback_trampoline
+_metaljax_clear_cache
+_metaljax_get_cache_memory
+_metaljax_get_active_memory
+_metaljax_get_peak_memory
+_metaljax_fbc_kernels_abi
