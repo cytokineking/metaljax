@@ -15,6 +15,7 @@
 #include "mla.h"
 #include "evo_attention.h"
 #include "flash_tri_attn.h"
+#include "haiku_ln.h"
 
 #include <algorithm>
 #include <optional>
@@ -180,6 +181,18 @@ bool Program::step_emit(const Entry& e,
     case kFlashTriAttnBwd: {
       auto out = FlashTriAttnBackward(
           {in(0), in(1), in(2), in(3), in(4), in(5), in(6), in(7)});
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kHaikuLnFwd: {
+      auto out = HaikuLayerNormForward({in(0), in(1), in(2), in(3)});
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kHaikuLnBwd: {
+      bool need_param_grads = at.empty() ? true : (at[0] != 0);
+      auto out = HaikuLayerNormBackward({in(0), in(1), in(2), in(3)},
+                                        need_param_grads);
       for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
       break;
     }

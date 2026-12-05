@@ -150,6 +150,8 @@ const NamedOp kOpNames[] = {
     {"metaljax.evo_attn_bwd",kEvoAttentionBackward},
     {"metaljax.flash_tri_attn_fwd", kFlashTriAttnFwd},
     {"metaljax.flash_tri_attn_bwd", kFlashTriAttnBwd},
+    {"metaljax.haiku_ln_fwd", kHaikuLnFwd},
+    {"metaljax.haiku_ln_bwd", kHaikuLnBwd},
     {"metaljax.sdpa", kSdpa},
     {"metaljax.sdpa.mask", kSdpaMask},
     {"metaljax.moe.eidx", kMoeEIdx},

@@ -6712,6 +6712,36 @@ absl::Status Lowering::LowerCustomCall(mlir::Operation* op) {
          /*taint=*/{});
     return absl::OkStatus();
   }
+  if (target == "metaljax_haiku_ln_fwd" || target == "metaljax_haiku_ln_bwd") {
+    const bool bwd = (target == "metaljax_haiku_ln_bwd");
+    const unsigned want_in = 4;
+    const unsigned want_out = bwd ? 3 : 2;
+    if (op->getNumOperands() != want_in || op->getNumResults() != want_out)
+      return Decline(absl::StrCat("custom call ", target, " arity mismatch"));
+    ASSIGN_OR_RETURN(
+        int opcode,
+        Opcode(bwd ? "metaljax.haiku_ln_bwd" : "metaljax.haiku_ln_fwd"));
+    std::vector<int> ins, outs;
+    ins.reserve(want_in);
+    outs.reserve(want_out);
+    for (mlir::Value v : op->getOperands()) {
+      ASSIGN_OR_RETURN(int s, Slot(v));
+      ins.push_back(s);
+    }
+    for (mlir::Value r : op->getResults()) {
+      RETURN_IF_ERROR(CheckValue(r));
+      outs.push_back(Bind(r));
+    }
+    std::vector<int64_t> attrs;
+    if (bwd) {
+      bool need_param_grads =
+          !op->getResult(1).use_empty() || !op->getResult(2).use_empty();
+      attrs.push_back(need_param_grads ? 1 : 0);
+    }
+    Emit(opcode, std::move(ins), std::move(outs), std::move(attrs),
+         std::nullopt, /*taint=*/{});
+    return absl::OkStatus();
+  }
 
   auto it = HostTargets().find(target);
   if (it == HostTargets().end())
