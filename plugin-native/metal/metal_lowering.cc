@@ -6687,6 +6687,31 @@ absl::Status Lowering::LowerCustomCall(mlir::Operation* op) {
   }
   if (target == "ApproxTopK") return LowerApproxTopK(op);
   if (target == kCallbackTarget) return LowerCallback(op);
+  if (target == "metaljax_flash_tri_attn_fwd" ||
+      target == "metaljax_flash_tri_attn_bwd") {
+    const bool bwd = (target == "metaljax_flash_tri_attn_bwd");
+    const unsigned want_in = bwd ? 8 : 5;
+    const unsigned want_out = bwd ? 4 : 2;
+    if (op->getNumOperands() != want_in || op->getNumResults() != want_out)
+      return Decline(absl::StrCat("custom call ", target, " arity mismatch"));
+    ASSIGN_OR_RETURN(
+        int opcode,
+        Opcode(bwd ? "metaljax.flash_tri_attn_bwd" : "metaljax.flash_tri_attn_fwd"));
+    std::vector<int> ins, outs;
+    ins.reserve(want_in);
+    outs.reserve(want_out);
+    for (mlir::Value v : op->getOperands()) {
+      ASSIGN_OR_RETURN(int s, Slot(v));
+      ins.push_back(s);
+    }
+    for (mlir::Value r : op->getResults()) {
+      RETURN_IF_ERROR(CheckValue(r));
+      outs.push_back(Bind(r));
+    }
+    Emit(opcode, std::move(ins), std::move(outs), {}, std::nullopt,
+         /*taint=*/{});
+    return absl::OkStatus();
+  }
 
   auto it = HostTargets().find(target);
   if (it == HostTargets().end())

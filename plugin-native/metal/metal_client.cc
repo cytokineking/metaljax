@@ -439,6 +439,43 @@ absl::StatusOr<xla::PjRtMemorySpace*> MetalDevice::memory_space_by_kind(
       absl::StrCat("metaljax: no memory space of kind ", memory_space_kind));
 }
 
+absl::StatusOr<tsl::AllocatorStats> MetalDevice::GetAllocatorStats() const {
+  tsl::AllocatorStats stats;
+  const int64_t active = static_cast<int64_t>(mx::get_active_memory());
+  const int64_t cache = static_cast<int64_t>(mx::get_cache_memory());
+  const int64_t peak = static_cast<int64_t>(mx::get_peak_memory());
+  const int64_t limit = static_cast<int64_t>(mx::get_memory_limit());
+  stats.bytes_in_use = active;
+  stats.peak_bytes_in_use = peak;
+  stats.bytes_reserved = active + cache;
+  stats.peak_bytes_reserved = std::max(peak, active + cache);
+  stats.peak_allocated_bytes = stats.peak_bytes_reserved;
+  stats.bytes_limit = limit;
+  stats.bytes_reservable_limit = limit;
+  stats.largest_free_block_bytes = cache;
+  return stats;
+}
+
+absl::Status MetalDevice::ClearMemoryStats() {
+  mx::reset_peak_memory();
+  return absl::OkStatus();
+}
+
+extern "C" {
+__attribute__((visibility("default"))) void metaljax_clear_cache() {
+  mx::clear_cache();
+}
+__attribute__((visibility("default"))) size_t metaljax_get_cache_memory() {
+  return mx::get_cache_memory();
+}
+__attribute__((visibility("default"))) size_t metaljax_get_active_memory() {
+  return mx::get_active_memory();
+}
+__attribute__((visibility("default"))) size_t metaljax_get_peak_memory() {
+  return mx::get_peak_memory();
+}
+}
+
 // ------------------------------------------------------------------ client
 
 MetalClient::MetalClient() {

@@ -14,6 +14,7 @@
 #include "gdn.h"
 #include "mla.h"
 #include "evo_attention.h"
+#include "flash_tri_attn.h"
 
 #include <algorithm>
 #include <optional>
@@ -170,6 +171,17 @@ bool Program::step_emit(const Entry& e,
     }
     case kEvoAttentionBackward: {
       env[e.outs[0]]=EvoAttentionBackward(at[0]?std::vector<mx::array>{in(0),in(1),in(2),in(3),in(4),in(5),in(6)}:std::vector<mx::array>{in(0),in(1),in(2),in(3)},at[0]);break;
+    }
+    case kFlashTriAttnFwd: {
+      auto out = FlashTriAttnForward({in(0), in(1), in(2), in(3), in(4)});
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kFlashTriAttnBwd: {
+      auto out = FlashTriAttnBackward(
+          {in(0), in(1), in(2), in(3), in(4), in(5), in(6), in(7)});
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
     }
     case kSdpa: {
       // metaljax.sdpa.emit. attrs [q_rec, k_rec, v_rec, dtype, out_dtype,

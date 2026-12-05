@@ -130,6 +130,8 @@ class MetalDevice final : public xla::PjRtDevice {
   absl::StatusOr<xla::PjRtMemorySpace*> default_memory_space() const override;
   absl::StatusOr<xla::PjRtMemorySpace*> memory_space_by_kind(
       absl::string_view memory_space_kind) const override;
+  absl::StatusOr<tsl::AllocatorStats> GetAllocatorStats() const override;
+  absl::Status ClearMemoryStats() override;
 
  private:
   xla::PjRtClient* client_;
