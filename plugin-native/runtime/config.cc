@@ -156,6 +156,7 @@ const NamedOp kOpNames[] = {
     {"metaljax.tri_mul_out_bwd", kTriMulOutBwd},
     {"metaljax.tri_mul_in_fwd", kTriMulInFwd},
     {"metaljax.tri_mul_in_bwd", kTriMulInBwd},
+    {"metaljax.threefry2x32", kThreefry2x32},
     {"metaljax.sdpa", kSdpa},
     {"metaljax.sdpa.mask", kSdpaMask},
     {"metaljax.moe.eidx", kMoeEIdx},

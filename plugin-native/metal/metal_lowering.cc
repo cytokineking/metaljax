@@ -6773,6 +6773,25 @@ absl::Status Lowering::LowerCustomCall(mlir::Operation* op) {
          /*taint=*/{});
     return absl::OkStatus();
   }
+  if (target == "metal_threefry2x32_ffi") {
+    if (op->getNumOperands() != 4 || op->getNumResults() != 2)
+      return Decline("custom call metal_threefry2x32_ffi arity mismatch");
+    ASSIGN_OR_RETURN(int opcode, Opcode("metaljax.threefry2x32"));
+    std::vector<int> ins, outs;
+    ins.reserve(4);
+    outs.reserve(2);
+    for (mlir::Value v : op->getOperands()) {
+      ASSIGN_OR_RETURN(int s, Slot(v));
+      ins.push_back(s);
+    }
+    for (mlir::Value r : op->getResults()) {
+      RETURN_IF_ERROR(CheckValue(r));
+      outs.push_back(Bind(r));
+    }
+    Emit(opcode, std::move(ins), std::move(outs), {}, std::nullopt,
+         /*taint=*/{});
+    return absl::OkStatus();
+  }
 
   auto it = HostTargets().find(target);
   if (it == HostTargets().end())

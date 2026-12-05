@@ -170,6 +170,7 @@ enum Op : int {
   kFlashTriAttnFwd,kFlashTriAttnBwd,
   kHaikuLnFwd,kHaikuLnBwd,
   kTriMulOutFwd,kTriMulOutBwd,kTriMulInFwd,kTriMulInBwd,
+  kThreefry2x32,
   // M5b: a counted loop msl_scan planned into one generated Metal kernel,
   // and a site where the handler computes on the HOST. Both were lowered by
   // src/metaljax/tape.py; the pseudo-names below are how it asked for them.

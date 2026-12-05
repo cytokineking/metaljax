@@ -47,6 +47,7 @@ cc_library(
         "ops_shape.cc",
         "program.cc",
         "runtime.cc",
+        "threefry.cc",
         "tri_mul.cc",
     ],
     hdrs = [
@@ -59,6 +60,7 @@ cc_library(
         "mla.h",
         "msl.h",
         "program.h",
+        "threefry.h",
         "tri_mul.h",
     ],
     copts = [

@@ -16,6 +16,7 @@
 #include "evo_attention.h"
 #include "flash_tri_attn.h"
 #include "haiku_ln.h"
+#include "threefry.h"
 #include "tri_mul.h"
 
 #include <algorithm>
@@ -210,6 +211,12 @@ bool Program::step_emit(const Entry& e,
           {in(0), in(1), in(2), in(3), in(4), in(5)},
           e.op == kTriMulInBwd);
       for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kThreefry2x32: {
+      auto out = Threefry2x32({in(0), in(1), in(2), in(3)});
+      env[e.outs[0]] = out[0];
+      env[e.outs[1]] = out[1];
       break;
     }
     case kSdpa: {
