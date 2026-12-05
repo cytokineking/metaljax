@@ -47,6 +47,7 @@ cc_library(
         "ops_shape.cc",
         "program.cc",
         "runtime.cc",
+        "tri_mul.cc",
     ],
     hdrs = [
         "gdn.h",
@@ -58,6 +59,7 @@ cc_library(
         "mla.h",
         "msl.h",
         "program.h",
+        "tri_mul.h",
     ],
     copts = [
         # MLX's half/bfloat16 headers declare a copy constructor without a

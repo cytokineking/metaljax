@@ -6742,6 +6742,37 @@ absl::Status Lowering::LowerCustomCall(mlir::Operation* op) {
          std::nullopt, /*taint=*/{});
     return absl::OkStatus();
   }
+  if (target == "metaljax_tri_mul_out_fwd" ||
+      target == "metaljax_tri_mul_out_bwd" ||
+      target == "metaljax_tri_mul_in_fwd" ||
+      target == "metaljax_tri_mul_in_bwd") {
+    const bool bwd = (target == "metaljax_tri_mul_out_bwd" ||
+                      target == "metaljax_tri_mul_in_bwd");
+    const bool incoming = (target == "metaljax_tri_mul_in_fwd" ||
+                           target == "metaljax_tri_mul_in_bwd");
+    const unsigned want_in = bwd ? 6 : 3;
+    const unsigned want_out = bwd ? 2 : 3;
+    if (op->getNumOperands() != want_in || op->getNumResults() != want_out)
+      return Decline(absl::StrCat("custom call ", target, " arity mismatch"));
+    const char* opname = incoming
+        ? (bwd ? "metaljax.tri_mul_in_bwd" : "metaljax.tri_mul_in_fwd")
+        : (bwd ? "metaljax.tri_mul_out_bwd" : "metaljax.tri_mul_out_fwd");
+    ASSIGN_OR_RETURN(int opcode, Opcode(opname));
+    std::vector<int> ins, outs;
+    ins.reserve(want_in);
+    outs.reserve(want_out);
+    for (mlir::Value v : op->getOperands()) {
+      ASSIGN_OR_RETURN(int s, Slot(v));
+      ins.push_back(s);
+    }
+    for (mlir::Value r : op->getResults()) {
+      RETURN_IF_ERROR(CheckValue(r));
+      outs.push_back(Bind(r));
+    }
+    Emit(opcode, std::move(ins), std::move(outs), {}, std::nullopt,
+         /*taint=*/{});
+    return absl::OkStatus();
+  }
 
   auto it = HostTargets().find(target);
   if (it == HostTargets().end())

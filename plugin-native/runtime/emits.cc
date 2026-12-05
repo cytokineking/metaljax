@@ -16,6 +16,7 @@
 #include "evo_attention.h"
 #include "flash_tri_attn.h"
 #include "haiku_ln.h"
+#include "tri_mul.h"
 
 #include <algorithm>
 #include <optional>
@@ -193,6 +194,21 @@ bool Program::step_emit(const Entry& e,
       bool need_param_grads = at.empty() ? true : (at[0] != 0);
       auto out = HaikuLayerNormBackward({in(0), in(1), in(2), in(3)},
                                         need_param_grads);
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kTriMulOutFwd:
+    case kTriMulInFwd: {
+      auto out = TriMulCoreForward({in(0), in(1), in(2)},
+                                   e.op == kTriMulInFwd);
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kTriMulOutBwd:
+    case kTriMulInBwd: {
+      auto out = TriMulCoreBackward(
+          {in(0), in(1), in(2), in(3), in(4), in(5)},
+          e.op == kTriMulInBwd);
       for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
       break;
     }
