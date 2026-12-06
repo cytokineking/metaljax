@@ -18,6 +18,7 @@ Licensed under the Apache License, Version 2.0.
 #include <vector>
 
 #include <sys/sysctl.h>   // hw.memsize: the footprint target's denominator
+#include <sys/utsname.h>  // Darwin release for Metal 4 / MPP capability check
 
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
@@ -461,6 +462,40 @@ absl::Status MetalDevice::ClearMemoryStats() {
   return absl::OkStatus();
 }
 
+namespace {
+
+int ParseAppleGpuGen(const std::string& arch) {
+  auto pos = arch.find("_g");
+  if (pos == std::string::npos) return 0;
+  return std::atoi(arch.c_str() + pos + 2);
+}
+
+bool HasMetal4NaxSupport() {
+  // Check OS level first: Metal 4 / MetalPerformancePrimitives requires macOS 26+ (Darwin 25+).
+  struct utsname u {};
+  if (::uname(&u) != 0 || std::atoi(u.release) < 25) return false;
+  // Honor explicit arch downgrade (e.g., METALJAX_MATMUL_PRECISION=highest -> applegpu_g16g).
+  if (const char* override_arch = std::getenv("MLX_METAL_GPU_ARCH")) {
+    if (override_arch[0] != '\0' && ParseAppleGpuGen(override_arch) < 17) {
+      return false;
+    }
+  }
+  try {
+    const auto& info = mx::device_info(mx::Device::gpu);
+    auto it = info.find("architecture");
+    if (it != info.end()) {
+      if (const auto* arch = std::get_if<std::string>(&it->second)) {
+        return ParseAppleGpuGen(*arch) >= 17;
+      }
+    }
+  } catch (...) {
+    return false;
+  }
+  return false;
+}
+
+}  // namespace
+
 extern "C" {
 __attribute__((visibility("default"))) void metaljax_clear_cache() {
   mx::clear_cache();
@@ -474,8 +509,15 @@ __attribute__((visibility("default"))) size_t metaljax_get_active_memory() {
 __attribute__((visibility("default"))) size_t metaljax_get_peak_memory() {
   return mx::get_peak_memory();
 }
+// Capability bitmask:
+//   bit 0 (0x1): portable Apple Silicon kernels (threefry, haiku_ln, tri_mul, clear_cache)
+//   bit 1 (0x2): Metal 4 / M5 NAX Flash Triangle Attention (mpp::tensor_ops::matmul2d)
+//   bit 2 (0x4): Round 2 portable kernels (tri_mul_pg4)
+//   bit 3 (0x8): Round 2 Metal 4 NAX kernels (flash_tri_attn_qkvg + D=16)
 __attribute__((visibility("default"))) uint32_t metaljax_fbc_kernels_abi() {
-  return 1u;
+  uint32_t caps = 0x1u | 0x4u;
+  if (HasMetal4NaxSupport()) caps |= (0x2u | 0x8u);
+  return caps;
 }
 }
 
