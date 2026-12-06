@@ -186,6 +186,17 @@ bool Program::step_emit(const Entry& e,
       for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
       break;
     }
+    case kFlashTriAttnQkvgFwd: {
+      auto out = FlashTriAttnQkvgForward({in(0), in(1), in(2), in(3)});
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kFlashTriAttnQkvgBwd: {
+      auto out = FlashTriAttnQkvgBackward(
+          {in(0), in(1), in(2), in(3), in(4), in(5), in(6)});
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
     case kHaikuLnFwd: {
       auto out = HaikuLayerNormForward({in(0), in(1), in(2), in(3)});
       for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
@@ -211,6 +222,21 @@ bool Program::step_emit(const Entry& e,
           {in(0), in(1), in(2), in(3), in(4), in(5)},
           e.op == kTriMulInBwd);
       for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kTriMulPg4OutFwd:
+    case kTriMulPg4InFwd: {
+      auto out = TriMulPg4Forward({in(0), in(1), in(2)},
+                                  e.op == kTriMulPg4InFwd);
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kTriMulPg4OutBwd:
+    case kTriMulPg4InBwd: {
+      auto out = TriMulPg4Backward(
+          {in(0), in(1), in(2), in(3), in(4), in(5)},
+          e.op == kTriMulPg4InBwd);
+      env[e.outs[0]] = out[0];
       break;
     }
     case kThreefry2x32: {

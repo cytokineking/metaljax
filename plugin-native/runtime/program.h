@@ -168,8 +168,10 @@ enum Op : int {
   kKvStarts, kKvUpdate, kDepends,
   kEvoAttentionForward,kEvoAttentionBackward,
   kFlashTriAttnFwd,kFlashTriAttnBwd,
+  kFlashTriAttnQkvgFwd,kFlashTriAttnQkvgBwd,
   kHaikuLnFwd,kHaikuLnBwd,
   kTriMulOutFwd,kTriMulOutBwd,kTriMulInFwd,kTriMulInBwd,
+  kTriMulPg4OutFwd,kTriMulPg4OutBwd,kTriMulPg4InFwd,kTriMulPg4InBwd,
   kThreefry2x32,
   // M5b: a counted loop msl_scan planned into one generated Metal kernel,
   // and a site where the handler computes on the HOST. Both were lowered by

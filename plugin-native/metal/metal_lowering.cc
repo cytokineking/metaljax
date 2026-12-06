@@ -6688,15 +6688,54 @@ absl::Status Lowering::LowerCustomCall(mlir::Operation* op) {
   if (target == "ApproxTopK") return LowerApproxTopK(op);
   if (target == kCallbackTarget) return LowerCallback(op);
   if (target == "metaljax_flash_tri_attn_fwd" ||
-      target == "metaljax_flash_tri_attn_bwd") {
-    const bool bwd = (target == "metaljax_flash_tri_attn_bwd");
-    const unsigned want_in = bwd ? 8 : 5;
-    const unsigned want_out = bwd ? 4 : 2;
+      target == "metaljax_flash_tri_attn_bwd" ||
+      target == "metaljax_flash_tri_attn_qkvg_fwd" ||
+      target == "metaljax_flash_tri_attn_qkvg_bwd") {
+    const bool qkvg = (target == "metaljax_flash_tri_attn_qkvg_fwd" ||
+                       target == "metaljax_flash_tri_attn_qkvg_bwd");
+    const bool bwd = (target == "metaljax_flash_tri_attn_bwd" ||
+                      target == "metaljax_flash_tri_attn_qkvg_bwd");
+    const unsigned want_in = qkvg ? (bwd ? 7 : 4) : (bwd ? 8 : 5);
+    const unsigned want_out = qkvg ? 2 : (bwd ? 4 : 2);
     if (op->getNumOperands() != want_in || op->getNumResults() != want_out)
       return Decline(absl::StrCat("custom call ", target, " arity mismatch"));
-    ASSIGN_OR_RETURN(
-        int opcode,
-        Opcode(bwd ? "metaljax.flash_tri_attn_bwd" : "metaljax.flash_tri_attn_fwd"));
+    const char* opname = qkvg
+        ? (bwd ? "metaljax.flash_tri_attn_qkvg_bwd" : "metaljax.flash_tri_attn_qkvg_fwd")
+        : (bwd ? "metaljax.flash_tri_attn_bwd" : "metaljax.flash_tri_attn_fwd");
+    ASSIGN_OR_RETURN(int opcode, Opcode(opname));
+    std::vector<int> ins, outs;
+    ins.reserve(want_in);
+    outs.reserve(want_out);
+    for (mlir::Value v : op->getOperands()) {
+      ASSIGN_OR_RETURN(int s, Slot(v));
+      ins.push_back(s);
+    }
+    for (mlir::Value r : op->getResults()) {
+      RETURN_IF_ERROR(CheckValue(r));
+      outs.push_back(Bind(r));
+    }
+    Emit(opcode, std::move(ins), std::move(outs), {}, std::nullopt,
+         /*taint=*/{});
+    return absl::OkStatus();
+  }
+  if (target == "metaljax_tri_mul_pg4_out_fwd" ||
+      target == "metaljax_tri_mul_pg4_out_bwd" ||
+      target == "metaljax_tri_mul_pg4_in_fwd" ||
+      target == "metaljax_tri_mul_pg4_in_bwd") {
+    unsigned want_in = 0, want_out = 0;
+    const char* opname = nullptr;
+    if (target == "metaljax_tri_mul_pg4_out_fwd") {
+      want_in = 3; want_out = 3; opname = "metaljax.tri_mul_pg4_out_fwd";
+    } else if (target == "metaljax_tri_mul_pg4_out_bwd") {
+      want_in = 6; want_out = 1; opname = "metaljax.tri_mul_pg4_out_bwd";
+    } else if (target == "metaljax_tri_mul_pg4_in_fwd") {
+      want_in = 3; want_out = 3; opname = "metaljax.tri_mul_pg4_in_fwd";
+    } else {
+      want_in = 6; want_out = 1; opname = "metaljax.tri_mul_pg4_in_bwd";
+    }
+    if (op->getNumOperands() != want_in || op->getNumResults() != want_out)
+      return Decline(absl::StrCat("custom call ", target, " arity mismatch"));
+    ASSIGN_OR_RETURN(int opcode, Opcode(opname));
     std::vector<int> ins, outs;
     ins.reserve(want_in);
     outs.reserve(want_out);
