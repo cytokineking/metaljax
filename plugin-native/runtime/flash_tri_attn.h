@@ -7,13 +7,17 @@
 
 namespace metaljax {
 
+// Runtime check for Metal 4 / NAX (macOS 26.2+ on non-phone M5+ / g17+ GPU,
+// honoring MLX_METAL_GPU_ARCH overrides).
+bool Metal4NaxAvailable();
+
 // Native M5 NAX Flash Triangle Attention (D == 16 or 32, BF16 Q/K/V/mask/bias).
 // Inputs (fwd): Q[B,N,H,D], K[B,N,H,D], V[B,N,H,D], mask[Bm,1,1,N], bias[H,N,N]
-// Outputs (fwd): Y[B,N,H,D] (bf16), L[B,H,N] (f32, base-2 logsumexp)
+// Outputs (fwd): Y[B,N,H,D] (bf16), L[B,H,N,2] (f32: {row_m (natural units), inv_row_sum})
 std::vector<mlx::core::array> FlashTriAttnForward(
     const std::vector<mlx::core::array>& xs);
 
-// Inputs (bwd): Q, K, V, Y, L, G, mask, bias
+// Inputs (bwd): Q, K, V, Y, L[B,H,N,2], G, mask, bias
 // Outputs (bwd): dQ[B,N,H,D], dK[B,N,H,D], dV[B,N,H,D], dBias[H,N,N] (all bf16)
 std::vector<mlx::core::array> FlashTriAttnBackward(
     const std::vector<mlx::core::array>& xs);
@@ -22,11 +26,11 @@ std::vector<mlx::core::array> FlashTriAttnBackward(
 // Consumes packed QKVG[B,N,4,H,D] from a single [M,C]@[C,4*H*D] GEMM with
 // zero slicing, fuses Y_gated = attn_out * sigmoid(gate + gb) in-register.
 // Inputs (fwd): QKVG[B,N,4,H,D], gb[H,D], mask[Bm,1,1,N], bias[H,N,N]
-// Outputs (fwd): Y_gated[B,N,H,D] (bf16), L[B,H,N] (f32)
+// Outputs (fwd): Y_gated[B,N,H,D] (bf16), L[B,H,N,2] (f32: {row_m (natural units), inv_row_sum})
 std::vector<mlx::core::array> FlashTriAttnQkvgForward(
     const std::vector<mlx::core::array>& xs);
 
-// Inputs (bwd): QKVG, gb, Y_gated, L, G_out, mask, bias
+// Inputs (bwd): QKVG, gb, Y_gated, L[B,H,N,2], G_out, mask, bias
 // Outputs (bwd): dQKVG[B,N,4,H,D] (bf16), dBias[H,N,N] (bf16)
 std::vector<mlx::core::array> FlashTriAttnQkvgBackward(
     const std::vector<mlx::core::array>& xs);

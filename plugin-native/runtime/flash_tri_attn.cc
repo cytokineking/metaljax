@@ -1,13 +1,21 @@
-// Native M5 NAX Flash Triangle Attention v5 (Forward + Deterministic Backward)
+// Native M5 NAX Flash Triangle Attention v6 (Forward + Deterministic Backward)
 // using Metal 4 MPP mpp::tensor_ops::matmul2d (bfloat16 -> float).
 // Supports both D=32 (Evoformer/ExtraMSA) and D=16 (TemplateEmbedding),
-// vectorized 64-bit bf16x4 loads/stores, FP16 dBpart + half4 bias reduction,
+// vectorized 64-bit bf16x4 loads/stores, BF16 dBpart + bf16 bias reduction,
+// exact separate {row_m, inv_row_sum} normalizer (no ULP loss on all-masked rows),
 // and fused QKVG + Sigmoid-Gate self-attention (1 GEMM fwd, 1 GEMM bwd).
 #include "flash_tri_attn.h"
 
+#include <cctype>
+#include <cstdlib>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <utility>
+#include <variant>
+
+#include <sys/utsname.h>
 
 #include "mlx/fast.h"
 
@@ -166,7 +174,7 @@ std::string MakeFwdBody(int D, bool qkvg) {
        << "const device bf16* Vp = V + bh_off;\n"
        << "device bf16* Yp = Y + bh_off;\n";
   }
-  ss << "device float* Lp = L + (long(b) * H + long(h)) * long(N);\n"
+  ss << "device float* Lp = L + (long(b) * H + long(h)) * long(N) * 2;\n"
      << "const long mb = (mask_shape[0] == 1) ? 0 : long(b);\n"
      << "const device bf16* mp = mask + mb * long(N);\n"
      << "const device bf16* bp = bias + long(h) * long(N) * long(N);\n"
@@ -204,27 +212,27 @@ std::string MakeFwdBody(int D, bool qkvg) {
      << "    const int c0b = k0 + sc.x, c1b = c0b + 16;\n"
      << "    for (short j = 0; j < 4; ++j) {\n"
      << "      float m0 = float(mp[c0b + j]), m1 = float(mp[c1b + j]);\n"
-     << "      s0[0 + j] = clamp(s0[0 + j] + m0 + float(brow0[c0b + j]), lo, hi) * kLog2E;\n"
-     << "      s0[4 + j] = clamp(s0[4 + j] + m0 + float(brow1[c0b + j]), lo, hi) * kLog2E;\n"
-     << "      s1[0 + j] = clamp(s1[0 + j] + m1 + float(brow0[c1b + j]), lo, hi) * kLog2E;\n"
-     << "      s1[4 + j] = clamp(s1[4 + j] + m1 + float(brow1[c1b + j]), lo, hi) * kLog2E;\n"
+     << "      s0[0 + j] = clamp(s0[0 + j] + m0 + float(brow0[c0b + j]), lo, hi);\n"
+     << "      s0[4 + j] = clamp(s0[4 + j] + m0 + float(brow1[c0b + j]), lo, hi);\n"
+     << "      s1[0 + j] = clamp(s1[0 + j] + m1 + float(brow0[c1b + j]), lo, hi);\n"
+     << "      s1[4 + j] = clamp(s1[4 + j] + m1 + float(brow1[c1b + j]), lo, hi);\n"
      << "    }\n"
      << "  } else {\n"
      << "    for (short j = 0; j < 4; ++j) {\n"
      << "      int c0 = k0 + sc.x + j, c1 = c0 + 16;\n"
      << "      float m0 = (c0 < N) ? float(mp[c0]) : 0.0f;\n"
      << "      float m1 = (c1 < N) ? float(mp[c1]) : 0.0f;\n"
-     << "      s0[0 + j] = (r0ok && c0 < N) ? (clamp(s0[0 + j] + m0 + float(brow0[c0]), lo, hi) * kLog2E) : -INFINITY;\n"
-     << "      s0[4 + j] = (r1ok && c0 < N) ? (clamp(s0[4 + j] + m0 + float(brow1[c0]), lo, hi) * kLog2E) : -INFINITY;\n"
-     << "      s1[0 + j] = (r0ok && c1 < N) ? (clamp(s1[0 + j] + m1 + float(brow0[c1]), lo, hi) * kLog2E) : -INFINITY;\n"
-     << "      s1[4 + j] = (r1ok && c1 < N) ? (clamp(s1[4 + j] + m1 + float(brow1[c1]), lo, hi) * kLog2E) : -INFINITY;\n"
+     << "      s0[0 + j] = (r0ok && c0 < N) ? clamp(s0[0 + j] + m0 + float(brow0[c0]), lo, hi) : -INFINITY;\n"
+     << "      s0[4 + j] = (r1ok && c0 < N) ? clamp(s0[4 + j] + m0 + float(brow1[c0]), lo, hi) : -INFINITY;\n"
+     << "      s1[0 + j] = (r0ok && c1 < N) ? clamp(s1[0 + j] + m1 + float(brow0[c1]), lo, hi) : -INFINITY;\n"
+     << "      s1[4 + j] = (r1ok && c1 < N) ? clamp(s1[4 + j] + m1 + float(brow1[c1]), lo, hi) : -INFINITY;\n"
      << "    }\n"
      << "  }\n"
      << "  float m_new[2] = {row_m[0], row_m[1]};\n"
      << "  row_max_reduce(s0, s1, m_new);\n"
      << "  float alpha[2];\n"
      << "  for (short i = 0; i < 2; ++i) {\n"
-     << "    alpha[i] = isinf(m_new[i]) ? 0.0f : fast::exp2(row_m[i] - m_new[i]);\n"
+     << "    alpha[i] = (isinf(m_new[i]) || isinf(row_m[i])) ? 0.0f : fast::exp2((row_m[i] - m_new[i]) * kLog2E);\n"
      << "    row_m[i] = m_new[i]; row_l[i] *= alpha[i];\n"
      << "  }\n"
      << "  frag_f32 p0, p1; frag_bf16 pb0, pb1;\n"
@@ -233,8 +241,8 @@ std::string MakeFwdBody(int D, bool qkvg) {
      << "    for (short j = 0; j < 4; ++j) {\n"
      << "      of0[i * 4 + j] *= ai;\n"
      << (D == 32 ? "      of1[i * 4 + j] *= ai;\n" : "")
-     << "      float e0 = isinf(mi) ? 0.0f : fast::exp2(s0[i * 4 + j] - mi);\n"
-     << "      float e1 = isinf(mi) ? 0.0f : fast::exp2(s1[i * 4 + j] - mi);\n"
+     << "      float e0 = (isinf(mi) || isinf(s0[i * 4 + j])) ? 0.0f : fast::exp2((s0[i * 4 + j] - mi) * kLog2E);\n"
+     << "      float e1 = (isinf(mi) || isinf(s1[i * 4 + j])) ? 0.0f : fast::exp2((s1[i * 4 + j] - mi) * kLog2E);\n"
      << "      p0[i * 4 + j] = e0; pb0[i * 4 + j] = bf16(e0);\n"
      << "      p1[i * 4 + j] = e1; pb1[i * 4 + j] = bf16(e1);\n"
      << "    }\n"
@@ -274,14 +282,20 @@ std::string MakeFwdBody(int D, bool qkvg) {
        << (D == 32 ? "    float s1 = 1.0f / (1.0f + exp(-(float(gtf1[i * 4 + j]) + float(gb1[j]))));\n    of1[i * 4 + j] = (of1[i * 4 + j] * inv) * s1;\n" : "")
        << "  }\n"
        << "  int r = q0 + sc.y + i * 8;\n"
-       << "  if (sc.x == 0 && r < N) Lp[r] = (row_l[i] > 0.0f) ? (row_m[i] + log2(row_l[i])) : -INFINITY;\n"
+       << "  if (sc.x == 0 && r < N) {\n"
+       << "    Lp[2 * r] = (row_l[i] > 0.0f) ? row_m[i] : -INFINITY;\n"
+       << "    Lp[2 * r + 1] = inv;\n"
+       << "  }\n"
        << "}\n";
   } else {
     ss << "for (short i = 0; i < 2; ++i) {\n"
        << "  float inv = (row_l[i] > 0.0f) ? (1.0f / row_l[i]) : 0.0f;\n"
        << "  for (short j = 0; j < 4; ++j) { of0[i * 4 + j] *= inv;" << (D == 32 ? " of1[i * 4 + j] *= inv;" : "") << " }\n"
        << "  int r = q0 + sc.y + i * 8;\n"
-       << "  if (sc.x == 0 && r < N) Lp[r] = (row_l[i] > 0.0f) ? (row_m[i] + log2(row_l[i])) : -INFINITY;\n"
+       << "  if (sc.x == 0 && r < N) {\n"
+       << "    Lp[2 * r] = (row_l[i] > 0.0f) ? row_m[i] : -INFINITY;\n"
+       << "    Lp[2 * r + 1] = inv;\n"
+       << "  }\n"
        << "}\n";
   }
   ss << "store_frag_rows(of0, Yp, q0, 0, N, hd, sc);\n"
@@ -364,11 +378,11 @@ std::string MakeBwdDqBody(int D, bool qkvg) {
   }
   ss << "const device bf16* Gp = G + bh_hd;\n"
      << "device bf16* dQp = dQ + bh_hd;\n"
-     << "const device float* Lp = L + bhn_off; const device float* Dp = D + bhn_off;\n"
+     << "const device float* Lp = L + bhn_off * 2; const device float* Dp = D + bhn_off;\n"
      << "const long mb = (mask_shape[0] == 1) ? 0 : long(b_clamped);\n"
      << "const device bf16* mp = mask + mb * long(N);\n"
      << "const device bf16* bp = bias + long(h) * long(N) * long(N);\n"
-     << "device half* dBp = dBpart + (long(bg) * H + long(h)) * long(N) * long(N);\n"
+     << "device bf16* dBp = dBpart + (long(bg) * H + long(h)) * long(N) * long(N);\n"
      << "threadgroup float ds_smem[" << (kBgWarps * 512) << "];\n"
      << "frag_bf16 qf0, gf0" << (D == 32 ? ", qf1, gf1" : "") << ";\n"
      << "const bool q_full = (q0 + 16 <= N);\n"
@@ -383,7 +397,8 @@ std::string MakeBwdDqBody(int D, bool qkvg) {
      << "}\n"
      << "const int r0 = q0 + sc.y, r1 = r0 + 8;\n"
      << "const bool r0ok = b_ok && (r0 < N), r1ok = b_ok && (r1 < N);\n"
-     << "float l_row[2] = {r0ok ? Lp[r0] : -INFINITY, r1ok ? Lp[r1] : -INFINITY};\n"
+     << "float lm_row[2] = {r0ok ? Lp[2 * r0] : -INFINITY, r1ok ? Lp[2 * r1] : -INFINITY};\n"
+     << "float li_row[2] = {r0ok ? Lp[2 * r0 + 1] : 0.0f, r1ok ? Lp[2 * r1 + 1] : 0.0f};\n"
      << "float d_row[2] = {r0ok ? Dp[r0] : 0.0f, r1ok ? Dp[r1] : 0.0f};\n"
      << "const device bf16* brow0 = bp + long(r0ok ? r0 : 0) * long(N);\n"
      << "const device bf16* brow1 = bp + long(r1ok ? r1 : 0) * long(N);\n"
@@ -410,20 +425,20 @@ std::string MakeBwdDqBody(int D, bool qkvg) {
      << (D == 32 ? "    nax_mma_16x32x16<true>(dp0, dp1, gf1, v01, v11);\n" : "")
      << "    frag_bf16 ds0, ds1;\n"
      << "    for (short i = 0; i < 2; ++i) {\n"
-     << "      bool rok = (i == 0) ? r0ok : r1ok; float li = l_row[i], di = d_row[i];\n"
+     << "      bool rok = (i == 0) ? r0ok : r1ok; float lm = lm_row[i], li = li_row[i], di = d_row[i];\n"
      << "      const device bf16* brow = (i == 0) ? brow0 : brow1;\n"
      << "      int sr_off = smem_base + (sc.y + i * 8) * 32 + sc.x;\n"
      << "      for (short j = 0; j < 4; ++j) {\n"
      << "        int c0 = k0 + sc.x + j, c1 = c0 + 16; float dsv0 = 0.0f, dsv1 = 0.0f;\n"
-     << "        if (rok && c0 < N && !isinf(li)) {\n"
+     << "        if (rok && c0 < N && li > 0.0f) {\n"
      << "          float z = s0[i * 4 + j] + float(mp[c0]) + float(brow[c0]); float c = clamp(z, lo, hi);\n"
      << "          float cd = (z > lo && z < hi) ? 1.0f : ((z == lo || z == hi) ? 0.5f : 0.0f);\n"
-     << "          dsv0 = fast::exp2(c * kLog2E - li) * (dp0[i * 4 + j] - di) * cd;\n"
+     << "          dsv0 = (fast::exp2((c - lm) * kLog2E) * li) * (dp0[i * 4 + j] - di) * cd;\n"
      << "        }\n"
-     << "        if (rok && c1 < N && !isinf(li)) {\n"
+     << "        if (rok && c1 < N && li > 0.0f) {\n"
      << "          float z = s1[i * 4 + j] + float(mp[c1]) + float(brow[c1]); float c = clamp(z, lo, hi);\n"
      << "          float cd = (z > lo && z < hi) ? 1.0f : ((z == lo || z == hi) ? 0.5f : 0.0f);\n"
-     << "          dsv1 = fast::exp2(c * kLog2E - li) * (dp1[i * 4 + j] - di) * cd;\n"
+     << "          dsv1 = (fast::exp2((c - lm) * kLog2E) * li) * (dp1[i * 4 + j] - di) * cd;\n"
      << "        }\n"
      << "        ds0[i * 4 + j] = bf16(dsv0); ds1[i * 4 + j] = bf16(dsv1);\n"
      << "        ds_smem[sr_off + j] = dsv0; ds_smem[sr_off + 16 + j] = dsv1;\n"
@@ -446,7 +461,7 @@ std::string MakeBwdDqBody(int D, bool qkvg) {
      << "    float sum = 0.0f;\n"
      << "    for (int g = 0; g < " << kBgWarps << "; ++g) sum += ds_smem[g * 512 + idx];\n"
      << "    int gr = q0 + (idx >> 5), gc = k0 + (idx & 31);\n"
-     << "    if (gr < N && gc < N) dBp[long(gr) * long(N) + gc] = half(sum);\n"
+     << "    if (gr < N && gc < N) dBp[long(gr) * long(N) + gc] = bf16(sum);\n"
      << "  }\n"
      << "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
      << "}\n"
@@ -485,7 +500,7 @@ std::string MakeBwdDkvBody(int D, bool qkvg) {
   }
   ss << "const device bf16* Gp = G + bh_hd;\n"
      << "device bf16* dKp = dK + bh_hd; device bf16* dVp = dV + bh_hd;\n"
-     << "const device float* Lp = L + bhn_off; const device float* Dp = D + bhn_off;\n"
+     << "const device float* Lp = L + bhn_off * 2; const device float* Dp = D + bhn_off;\n"
      << "const long mb = (mask_shape[0] == 1) ? 0 : long(b);\n"
      << "const device bf16* mp = mask + mb * long(N);\n"
      << "const device bf16* btp = biasT + long(h) * long(N) * long(N);\n"
@@ -524,27 +539,27 @@ std::string MakeBwdDkvBody(int D, bool qkvg) {
      << "  nax_mma_16x32x16<true>(dpt0, dpt1, vf0, g00, g10);\n"
      << (D == 32 ? "  nax_mma_16x32x16<true>(dpt0, dpt1, vf1, g01, g11);\n" : "")
      << "  frag_bf16 pt0, pt1, dst0, dst1;\n"
-     << "  float l0[4], d0[4], l1[4], d1[4];\n"
+     << "  float lm0[4], li0[4], d0[4], lm1[4], li1[4], d1[4];\n"
      << "  for (short j = 0; j < 4; ++j) {\n"
      << "    int cq0 = q0 + sc.x + j, cq1 = cq0 + 16;\n"
-     << "    l0[j] = (cq0 < N) ? Lp[cq0] : -INFINITY; d0[j] = (cq0 < N) ? Dp[cq0] : 0.0f;\n"
-     << "    l1[j] = (cq1 < N) ? Lp[cq1] : -INFINITY; d1[j] = (cq1 < N) ? Dp[cq1] : 0.0f;\n"
+     << "    lm0[j] = (cq0 < N) ? Lp[2 * cq0] : -INFINITY; li0[j] = (cq0 < N) ? Lp[2 * cq0 + 1] : 0.0f; d0[j] = (cq0 < N) ? Dp[cq0] : 0.0f;\n"
+     << "    lm1[j] = (cq1 < N) ? Lp[2 * cq1] : -INFINITY; li1[j] = (cq1 < N) ? Lp[2 * cq1 + 1] : 0.0f; d1[j] = (cq1 < N) ? Dp[cq1] : 0.0f;\n"
      << "  }\n"
      << "  for (short i = 0; i < 2; ++i) {\n"
      << "    bool kok = (i == 0) ? kr0ok : kr1ok; float mki = mk[i];\n"
      << "    const device bf16* btrow = (i == 0) ? btrow0 : btrow1;\n"
      << "    for (short j = 0; j < 4; ++j) {\n"
      << "      int cq0 = q0 + sc.x + j, cq1 = cq0 + 16;\n"
-     << "      if (kok && cq0 < N && !isinf(l0[j])) {\n"
+     << "      if (kok && cq0 < N && li0[j] > 0.0f) {\n"
      << "        float z = st0[i * 4 + j] + mki + float(btrow[cq0]); float c = clamp(z, lo, hi);\n"
      << "        float cd = (z > lo && z < hi) ? 1.0f : ((z == lo || z == hi) ? 0.5f : 0.0f);\n"
-     << "        float p = fast::exp2(c * kLog2E - l0[j]);\n"
+     << "        float p = fast::exp2((c - lm0[j]) * kLog2E) * li0[j];\n"
      << "        pt0[i * 4 + j] = bf16(p); dst0[i * 4 + j] = bf16(p * (dpt0[i * 4 + j] - d0[j]) * cd);\n"
      << "      } else { pt0[i * 4 + j] = bf16(0.0f); dst0[i * 4 + j] = bf16(0.0f); }\n"
-     << "      if (kok && cq1 < N && !isinf(l1[j])) {\n"
+     << "      if (kok && cq1 < N && li1[j] > 0.0f) {\n"
      << "        float z = st1[i * 4 + j] + mki + float(btrow[cq1]); float c = clamp(z, lo, hi);\n"
      << "        float cd = (z > lo && z < hi) ? 1.0f : ((z == lo || z == hi) ? 0.5f : 0.0f);\n"
-     << "        float p = fast::exp2(c * kLog2E - l1[j]);\n"
+     << "        float p = fast::exp2((c - lm1[j]) * kLog2E) * li1[j];\n"
      << "        pt1[i * 4 + j] = bf16(p); dst1[i * 4 + j] = bf16(p * (dpt1[i * 4 + j] - d1[j]) * cd);\n"
      << "      } else { pt1[i * 4 + j] = bf16(0.0f); dst1[i * 4 + j] = bf16(0.0f); }\n"
      << "    }\n"
@@ -563,7 +578,7 @@ std::string MakeBwdDkvBody(int D, bool qkvg) {
   return ss.str();
 }
 
-const std::string kReduceBiasHalf4 = R"MSL(
+const std::string kReduceBiasBf16 = R"MSL(
 const long nbg = long(dBpart_shape[0]);
 const long plane = long(dBpart_shape[1]) * long(dBpart_shape[2]) * long(dBpart_shape[3]);
 const long idx4 = long(thread_position_in_grid.x) * 4;
@@ -606,8 +621,8 @@ struct Kernels {
 
 const mx::fast::CustomKernelFunction& GetDbKernel() {
   static auto* k = new mx::fast::CustomKernelFunction(
-      mx::fast::metal_kernel("fbc_nax_flash_tri_bwd_db_h4",
-                             {"dBpart"}, {"dBias"}, kReduceBiasHalf4, "", true, false));
+      mx::fast::metal_kernel("fbc_nax_flash_tri_bwd_db_bf16",
+                             {"dBpart"}, {"dBias"}, kReduceBiasBf16, "", true, false));
   return *k;
 }
 
@@ -669,35 +684,138 @@ const Kernels& GetKernels(int D, bool qkvg) {
     static Kernels* k = BuildKernelSet(32, true);
     return *k;
   }
-  static Kernels* k = BuildKernelSet(16, true);
-  return *k;
+  if (qkvg && D == 16) {
+    static Kernels* k = BuildKernelSet(16, true);
+    return *k;
+  }
+  throw std::invalid_argument(
+      "metaljax flash_tri_attn supports only head_dim in {16, 32}, got " +
+      std::to_string(D));
+}
+
+std::pair<int, char> ParseAppleGpuArch(const std::string& arch) {
+  auto pos = arch.find("_g");
+  if (pos == std::string::npos) return {0, '\0'};
+  size_t i = pos + 2;
+  int gen = 0;
+  while (i < arch.size() && std::isdigit(static_cast<unsigned char>(arch[i]))) {
+    gen = gen * 10 + (arch[i] - '0');
+    ++i;
+  }
+  char suffix = (i < arch.size())
+      ? static_cast<char>(std::tolower(static_cast<unsigned char>(arch[i])))
+      : '\0';
+  return {gen, suffix};
+}
+
+bool ArchSupportsNax(const std::string& arch) {
+  auto [gen, suffix] = ParseAppleGpuArch(arch);
+  if (gen >= 18) return true;
+  if (gen == 17) return suffix != 'p';  // Exclude phone-class g17p; allow M5 g17g/s/c/d.
+  return false;
+}
+
+inline mx::array AsContigBf16(const mx::array& a) {
+  mx::array b = (a.dtype() == mx::bfloat16) ? a : mx::astype(a, mx::bfloat16);
+  return mx::contiguous(b);
+}
+
+inline mx::array AsContigF32(const mx::array& a) {
+  mx::array b = (a.dtype() == mx::float32) ? a : mx::astype(a, mx::float32);
+  return mx::contiguous(b);
+}
+
+void RequireNaxAndHeadDim(int D, const char* op) {
+  if (!Metal4NaxAvailable()) {
+    throw std::runtime_error(
+        std::string(op) + " requires Metal 4 NAX (M5+ GPU on macOS 26.2+)");
+  }
+  if (D != 16 && D != 32) {
+    throw std::invalid_argument(
+        std::string(op) + " requires head_dim in {16, 32}, got " + std::to_string(D));
+  }
 }
 
 }  // namespace
 
+bool Metal4NaxAvailable() {
+  // Metal 4 / MPP cooperative-tensor NAX requires macOS 26.2+ (Darwin 25.2+).
+  struct utsname u {};
+  if (::uname(&u) != 0) return false;
+  int major = 0, minor = 0;
+  const char* p = u.release;
+  while (*p && std::isdigit(static_cast<unsigned char>(*p))) {
+    major = major * 10 + (*p++ - '0');
+  }
+  if (*p == '.') {
+    ++p;
+    while (*p && std::isdigit(static_cast<unsigned char>(*p))) {
+      minor = minor * 10 + (*p++ - '0');
+    }
+  }
+  if (major < 25 || (major == 25 && minor < 2)) return false;
+  // Honor explicit arch override (e.g. METALJAX_MATMUL_PRECISION=highest -> applegpu_g16g).
+  if (const char* override_arch = std::getenv("MLX_METAL_GPU_ARCH")) {
+    if (override_arch[0] != '\0' && !ArchSupportsNax(override_arch)) {
+      return false;
+    }
+  }
+  try {
+    const auto& info = mx::device_info(mx::Device::gpu);
+    auto it = info.find("architecture");
+    if (it != info.end()) {
+      if (const auto* arch = std::get_if<std::string>(&it->second)) {
+        return ArchSupportsNax(*arch);
+      }
+    }
+  } catch (...) {
+    return false;
+  }
+  return false;
+}
+
 std::vector<mx::array> FlashTriAttnForward(const std::vector<mx::array>& xs) {
-  const mx::array& Q = xs[0];
+  mx::array Q = AsContigBf16(xs[0]);
+  mx::array K = AsContigBf16(xs[1]);
+  mx::array V = AsContigBf16(xs[2]);
+  mx::array mask = AsContigBf16(xs[3]);
+  mx::array bias = AsContigBf16(xs[4]);
+  if (Q.ndim() != 4) throw std::invalid_argument("FlashTriAttnForward: Q must be 4D");
   const int B = Q.shape(0), N = Q.shape(1), H = Q.shape(2), D = Q.shape(3);
+  RequireNaxAndHeadDim(D, "FlashTriAttnForward");
+  if (B == 0 || N == 0 || H == 0) {
+    return {mx::zeros({B, N, H, D}, mx::bfloat16), mx::zeros({B, H, N, 2}, mx::float32)};
+  }
   const auto& k = GetKernels(D, /*qkvg=*/false);
   const int BQ = 16 * kFwdWarps;
   const int nblocks = (N + BQ - 1) / BQ;
-  return k.fwd(xs, {{B, N, H, D}, {B, H, N}}, {mx::bfloat16, mx::float32},
+  return k.fwd({Q, K, V, mask, bias}, {{B, N, H, D}, {B, H, N, 2}},
+               {mx::bfloat16, mx::float32},
                {nblocks * kFwdWarps * 32, H, B}, {kFwdWarps * 32, 1, 1},
                {}, std::nullopt, false, {});
 }
 
 std::vector<mx::array> FlashTriAttnBackward(const std::vector<mx::array>& xs) {
-  // xs: Q, K, V, Y, L, G, mask, bias
-  const mx::array& Q = xs[0];
-  const mx::array& K = xs[1];
-  const mx::array& V = xs[2];
-  const mx::array& Y = xs[3];
-  const mx::array& L = xs[4];
-  const mx::array& G = xs[5];
-  const mx::array& mask = xs[6];
-  const mx::array& bias = xs[7];
-
+  // xs: Q, K, V, Y, L[B,H,N,2], G, mask, bias
+  mx::array Q = AsContigBf16(xs[0]);
+  mx::array K = AsContigBf16(xs[1]);
+  mx::array V = AsContigBf16(xs[2]);
+  mx::array Y = AsContigBf16(xs[3]);
+  mx::array L = AsContigF32(xs[4]);
+  mx::array G = AsContigBf16(xs[5]);
+  mx::array mask = AsContigBf16(xs[6]);
+  mx::array bias = AsContigBf16(xs[7]);
+  if (Q.ndim() != 4 || L.ndim() != 4 || L.shape(3) != 2) {
+    throw std::invalid_argument("FlashTriAttnBackward: invalid Q or L[B,H,N,2] shape");
+  }
   const int B = Q.shape(0), N = Q.shape(1), H = Q.shape(2), D = Q.shape(3);
+  RequireNaxAndHeadDim(D, "FlashTriAttnBackward");
+  if (B == 0 || N == 0 || H == 0) {
+    return {mx::zeros({B, N, H, D}, mx::bfloat16),
+            mx::zeros({B, N, H, D}, mx::bfloat16),
+            mx::zeros({B, N, H, D}, mx::bfloat16),
+            mx::zeros({H, N, N}, mx::bfloat16)};
+  }
   const auto& k = GetKernels(D, /*qkvg=*/false);
   const int nblocks = (N + 16 * kDkvWarps - 1) / (16 * kDkvWarps);
   const int nq16 = (N + 15) / 16;
@@ -711,7 +829,7 @@ std::vector<mx::array> FlashTriAttnBackward(const std::vector<mx::array>& xs) {
   auto biasT = mx::contiguous(mx::swapaxes(bias, -1, -2));
   auto dq_db = k.dq({Q, K, V, G, L, Drow, mask, bias},
                     {{B, N, H, D}, {nbg, H, N, N}},
-                    {mx::bfloat16, mx::float16},
+                    {mx::bfloat16, mx::bfloat16},
                     {nq16 * kBgWarps * 32, H, nbg}, {kBgWarps * 32, 1, 1},
                     {}, std::nullopt, false, {});
   auto dkv = k.dkv({Q, K, V, G, L, Drow, mask, biasT},
@@ -727,27 +845,44 @@ std::vector<mx::array> FlashTriAttnBackward(const std::vector<mx::array>& xs) {
 
 std::vector<mx::array> FlashTriAttnQkvgForward(const std::vector<mx::array>& xs) {
   // xs: QKVG[B,N,4,H,D], gb[H,D], mask[Bm,1,1,N], bias[H,N,N]
-  const mx::array& QKVG = xs[0];
+  mx::array QKVG = AsContigBf16(xs[0]);
+  mx::array gb = AsContigBf16(xs[1]);
+  mx::array mask = AsContigBf16(xs[2]);
+  mx::array bias = AsContigBf16(xs[3]);
+  if (QKVG.ndim() != 5 || QKVG.shape(2) != 4) {
+    throw std::invalid_argument("FlashTriAttnQkvgForward: QKVG must be [B,N,4,H,D]");
+  }
   const int B = QKVG.shape(0), N = QKVG.shape(1), H = QKVG.shape(3), D = QKVG.shape(4);
+  RequireNaxAndHeadDim(D, "FlashTriAttnQkvgForward");
+  if (B == 0 || N == 0 || H == 0) {
+    return {mx::zeros({B, N, H, D}, mx::bfloat16), mx::zeros({B, H, N, 2}, mx::float32)};
+  }
   const auto& k = GetKernels(D, /*qkvg=*/true);
   const int BQ = 16 * kFwdWarps;
   const int nblocks = (N + BQ - 1) / BQ;
-  return k.fwd(xs, {{B, N, H, D}, {B, H, N}}, {mx::bfloat16, mx::float32},
+  return k.fwd({QKVG, gb, mask, bias}, {{B, N, H, D}, {B, H, N, 2}},
+               {mx::bfloat16, mx::float32},
                {nblocks * kFwdWarps * 32, H, B}, {kFwdWarps * 32, 1, 1},
                {}, std::nullopt, false, {});
 }
 
 std::vector<mx::array> FlashTriAttnQkvgBackward(const std::vector<mx::array>& xs) {
-  // xs: QKVG, gb, Y_gated, L, G_out, mask, bias
-  const mx::array& QKVG = xs[0];
-  const mx::array& gb = xs[1];
-  const mx::array& Y_gated = xs[2];
-  const mx::array& L = xs[3];
-  const mx::array& G_out = xs[4];
-  const mx::array& mask = xs[5];
-  const mx::array& bias = xs[6];
-
+  // xs: QKVG, gb, Y_gated, L[B,H,N,2], G_out, mask, bias
+  mx::array QKVG = AsContigBf16(xs[0]);
+  mx::array gb = AsContigBf16(xs[1]);
+  mx::array Y_gated = AsContigBf16(xs[2]);
+  mx::array L = AsContigF32(xs[3]);
+  mx::array G_out = AsContigBf16(xs[4]);
+  mx::array mask = AsContigBf16(xs[5]);
+  mx::array bias = AsContigBf16(xs[6]);
+  if (QKVG.ndim() != 5 || QKVG.shape(2) != 4 || L.ndim() != 4 || L.shape(3) != 2) {
+    throw std::invalid_argument("FlashTriAttnQkvgBackward: invalid QKVG or L[B,H,N,2] shape");
+  }
   const int B = QKVG.shape(0), N = QKVG.shape(1), H = QKVG.shape(3), D = QKVG.shape(4);
+  RequireNaxAndHeadDim(D, "FlashTriAttnQkvgBackward");
+  if (B == 0 || N == 0 || H == 0) {
+    return {mx::zeros({B, N, 4, H, D}, mx::bfloat16), mx::zeros({H, N, N}, mx::bfloat16)};
+  }
   const int M = B * N, HD = H * D;
   const auto& k = GetKernels(D, /*qkvg=*/true);
   const int nblocks = (N + 16 * kDkvWarps - 1) / (16 * kDkvWarps);
@@ -765,7 +900,7 @@ std::vector<mx::array> FlashTriAttnQkvgBackward(const std::vector<mx::array>& xs
   auto biasT = mx::contiguous(mx::swapaxes(bias, -1, -2));
   auto dq_db = k.dq({QKVG, dg[1], L, dg[0], mask, bias},
                     {{B, N, H, D}, {nbg, H, N, N}},
-                    {mx::bfloat16, mx::float16},
+                    {mx::bfloat16, mx::bfloat16},
                     {nq16 * kBgWarps * 32, H, nbg}, {kBgWarps * 32, 1, 1},
                     {}, std::nullopt, false, {});
   auto dkv = k.dkv({QKVG, dg[1], L, dg[0], mask, biasT},

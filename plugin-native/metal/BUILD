@@ -229,6 +229,7 @@ cc_library(
         "@llvm-project//mlir:BytecodeWriter",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",
+        "//runtime",
         "@mlx",
         "@tsl//tsl/platform:fingerprint",
         "@xla//xla:shape_util",

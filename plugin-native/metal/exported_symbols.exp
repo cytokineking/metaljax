@@ -10,8 +10,9 @@
 # plugin first, TF's LLVM instead aborts on duplicate CommandLine options).
 # It reached every keras / gemma-lib / maxtext benchmark row.
 #
-# Keep this list at exactly two entries.  A third export is a decision about
-# what this plugin promises the process it is loaded into.
+# Keep this list minimal and deliberate: these 7 C-ABI symbols are the complete
+# public surface of libmetal_pjrt_native.dylib (PJRT entry, callback bridge,
+# MLX cache release / memory counters, and FreeBindCraft kernel capability mask).
 _GetPjrtApi
 _metaljax_native_set_callback_trampoline
 _metaljax_clear_cache

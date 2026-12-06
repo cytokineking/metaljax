@@ -11,7 +11,8 @@ and in one that has the public `mlx` the two libraries coexist instead of
 colliding.
 
 The plugin embeds no CPython, so one wheel tagged
-py3-none-macosx_14_0_arm64 serves every supported interpreter.
+py3-none-macosx_<max_minos_major>_0_arm64 (derived from the shipped dylibs'
+LC_BUILD_VERSION minos) serves every supported interpreter.
 
 Release rule 1 (every number in a release table comes from the release
 binary) is why a PREBUILT dylib may be named via METALJAX_NATIVE_DYLIB
@@ -43,10 +44,12 @@ class CustomBuildHook(BuildHookInterface):
         # The vendored Metal runtime rides along.  force_include rather than
         # an `artifacts` glob in pyproject.toml: which files ship is decided
         # here, per build, next to the code that requires them.
-        build_data.setdefault("force_include", {}).update(
-            self._vendored_mlx(libdir))
+        mlx_files = self._vendored_mlx(libdir)
+        build_data.setdefault("force_include", {}).update(mlx_files)
         build_data["pure_python"] = False
-        build_data["tag"] = "py3-none-macosx_14_0_arm64"
+        build_data["tag"] = _wheel_tag_for_binaries(
+            [libdir / NATIVE_DYLIB, *[pathlib.Path(p) for p in mlx_files if p.endswith(".dylib")]]
+        )
 
     # -- version consistency ----------------------------------------------
 
@@ -107,6 +110,7 @@ class CustomBuildHook(BuildHookInterface):
             _unlink_forced(out)
             shutil.copyfile(src, out)      # not copy2: frozen copies are r-x
             out.chmod(0o755)
+            _sanitize_rpaths(out)
             return
         # Reuse a dylib already in place (a dev tree carries one so the
         # editable install works); rebuild only when there is none.
@@ -134,6 +138,31 @@ class CustomBuildHook(BuildHookInterface):
         _unlink_forced(out)
         shutil.copyfile(built, out)      # not copy2: bazel outputs are r-x
         out.chmod(0o755)
+        _sanitize_rpaths(out)
+
+
+def _sanitize_rpaths(dylib):
+    """Strip build-host and Bazel _solib_ LC_RPATH entries so shipped wheels are relocatable."""
+    out = subprocess.check_output(["otool", "-l", str(dylib)], text=True)
+    rpaths = re.findall(r"cmd LC_RPATH\n\s+cmdsize \d+\n\s+path (.+?) \(offset \d+\)", out)
+    removed = False
+    for rp in rpaths:
+        if rp.startswith("/") or "_solib_" in rp:
+            dylib.chmod(0o755)
+            subprocess.run(["install_name_tool", "-delete_rpath", rp, str(dylib)], check=True)
+            removed = True
+    if removed:
+        subprocess.run(["codesign", "-f", "-s", "-", str(dylib)], check=True)
+
+
+def _wheel_tag_for_binaries(dylibs):
+    """Match the wheel macOS major tag to the highest LC_BUILD_VERSION minos shipped."""
+    max_major = 14
+    for dylib in dylibs:
+        out = subprocess.check_output(["otool", "-l", str(dylib)], text=True)
+        for m in re.finditer(r"cmd LC_BUILD_VERSION\b.*?\bminos (\d+)(?:\.\d+)*", out, re.S):
+            max_major = max(max_major, int(m.group(1)))
+    return f"py3-none-macosx_{max_major}_0_arm64"
 
 
 def _unlink_forced(path):

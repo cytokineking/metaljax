@@ -708,136 +708,51 @@ NormChain MatchNormalizedParts(mlir::Value xn, mlir::Value b10,
     // RMS: the variance IS the mean of the squares.
     MatchSquareOf(PeelUpcast(MatchMean(var_v, out_shape, ops), &ops), x, ops);
   } else {
-    // LayerNorm: either flax's clamped moment difference `max(0, E[x^2] - E[x]^2)`
-    // or haiku/jax's two-pass `jnp.var(x, axis=-1, keepdims=True)` (often
-    // outlined into a `func.call @_var(x_f32, ddof=0)` helper).
+    // LayerNorm, as flax computes it: `max(0, E[x^2] - E[x]^2)`.
     ch.layer = true;
-    auto verify_mean_sub_is_x_mean = [&](mlir::Value* out_mu) {
-      auto mb = mlir::dyn_cast_or_null<mlir::stablehlo::BroadcastInDimOp>(
-          mean_sub.getDefiningOp());
-      if (!mb) Bail("the subtracted mean is not broadcast");
-      std::vector<int64_t> ident;
-      for (size_t i = 0; i < R; i++) ident.push_back(static_cast<int64_t>(i));
-      auto bd = mb.getBroadcastDimensions();
-      if (std::vector<int64_t>(bd.begin(), bd.end()) != ident)
-        Bail("the subtracted mean broadcast has the wrong dims");
-      ops.push_back(mb);
-      mlir::Value mu = PeelKeepReshape(mb.getOperand(), out_shape, &ops);
-      if (PeelUpcast(MatchMean(mu, out_shape, ops), &ops) != x)
-        Bail("the subtracted mean is not the mean over x");
-      if (out_mu != nullptr) *out_mu = mu;
-    };
-
-    if (auto call = mlir::dyn_cast_or_null<mlir::func::CallOp>(
-            var_v.getDefiningOp())) {
-      // Haiku `jnp.var(inputs, axis=-1, keepdims=True)` lowers to
-      // `call @_var*(%x_up, %ddof)` with ddof == 0.
-      const std::string callee_name = call.getCallee().str();
-      if (callee_name.rfind("_var", 0) != 0 || call.getNumOperands() != 2 ||
-          call.getNumResults() != 1)
-        Bail("the variance call is not jnp.var");
-      std::vector<mlir::Operation*> dops;
-      auto ddof = SplatThroughCasts(call.getOperand(1), &dops);
-      if (!ddof.has_value() || *ddof != 0.0)
-        Bail("jnp.var has nonzero ddof");
-      if (PeelUpcast(call.getOperand(0), &ops) != x)
-        Bail("jnp.var input is not the normed value");
-      auto module = call->getParentOfType<mlir::ModuleOp>();
-      auto callee = module ? module.lookupSymbol<mlir::func::FuncOp>(callee_name)
-                           : nullptr;
-      if (!callee || callee.getBody().getBlocks().size() != 1)
-        Bail("jnp.var callee not inspectable");
-      // Verify callee reduces only the last axis (R-1) via add/square.
-      int reduces_found = 0;
-      bool has_square = false;
-      for (mlir::Operation& co : callee.getBody().front()) {
-        if (auto red = mlir::dyn_cast<mlir::stablehlo::ReduceOp>(&co)) {
-          auto dims = red.getDimensions();
-          if (dims.size() != 1 || dims[0] != static_cast<int64_t>(R) - 1)
-            Bail("jnp.var reduces wrong axis");
-          reduces_found++;
-        } else if (OpName(&co) == "chlo.square" ||
-                   OpName(&co) == "stablehlo.multiply") {
-          has_square = true;
-        }
-      }
-      if (reduces_found != 2 || !has_square)
-        Bail("jnp.var body does not match two-pass variance");
-      ops.push_back(call);
-      ops.insert(ops.end(), dops.begin(), dops.end());
-      verify_mean_sub_is_x_mean(nullptr);
-    } else if (auto mx = mlir::dyn_cast_or_null<mlir::stablehlo::MaxOp>(
-                   var_v.getDefiningOp())) {
-      ops.push_back(mx);
-      mlir::Value diff;
-      for (bool swap : {false, true}) {
-        mlir::Value a = swap ? mx.getRhs() : mx.getLhs();
-        mlir::Value b = swap ? mx.getLhs() : mx.getRhs();
-        std::vector<mlir::Operation*> zops;
-        if (!IsPositiveZeroSplat(b, &zops)) continue;
-        diff = a;
-        ops.insert(ops.end(), zops.begin(), zops.end());
-        break;
-      }
-      if (!diff) Bail("the variance clamp is not against zero");
-      auto sub = mlir::dyn_cast_or_null<mlir::stablehlo::SubtractOp>(
-          diff.getDefiningOp());
-      if (!sub) Bail("the variance is not a moment difference");
-      ops.push_back(sub);
-      // E[x^2].
-      MatchSquareOf(PeelUpcast(MatchMean(sub.getLhs(), out_shape, ops), &ops), x,
-                    ops);
-      // E[x]^2 -- and the mean squared here has to be the very mean the normed
-      // value subtracted, or this is some other function of x.
-      auto msq = mlir::dyn_cast_or_null<mlir::stablehlo::MulOp>(
-          sub.getRhs().getDefiningOp());
-      if (!msq || msq.getLhs() != msq.getRhs())
-        Bail("the second moment is not the square of a mean");
-      ops.push_back(msq);
-      mlir::Value mu = msq.getLhs();
-      if (PeelUpcast(MatchMean(mu, out_shape, ops), &ops) != x)
-        Bail("the mean is not over the normed input");
-      auto mb = mlir::dyn_cast_or_null<mlir::stablehlo::BroadcastInDimOp>(
-          mean_sub.getDefiningOp());
-      if (!mb) Bail("the subtracted mean is not broadcast");
-      std::vector<int64_t> ident;
-      for (size_t i = 0; i < R; i++) ident.push_back(static_cast<int64_t>(i));
-      auto bd = mb.getBroadcastDimensions();
-      if (std::vector<int64_t>(bd.begin(), bd.end()) != ident)
-        Bail("the subtracted mean broadcast has the wrong dims");
-      ops.push_back(mb);
-      if (PeelKeepReshape(mb.getOperand(), out_shape, &ops) != mu)
-        Bail("the subtracted mean is not the mean");
-    } else {
-      // Inline two-pass variance: mean(square(x - mean(x)))
-      mlir::Value sqv = PeelUpcast(MatchMean(var_v, out_shape, ops), &ops);
-      mlir::Operation* sq = DefOf(sqv, "the variance square");
-      mlir::Value centered;
-      if (OpName(sq) == "chlo.square" && sq->getNumOperands() == 1) {
-        centered = sq->getOperand(0);
-      } else if (auto smul = mlir::dyn_cast<mlir::stablehlo::MulOp>(sq);
-                 smul && smul.getLhs() == smul.getRhs()) {
-        centered = smul.getLhs();
-      } else {
-        Bail("the variance is not a clamped moment difference or two-pass square");
-      }
-      ops.push_back(sq);
-      mlir::Value v_mean_sub;
-      mlir::Value vx =
-          PeelUpcast(PeelMeanSubtract(centered, &ops, &v_mean_sub), &ops);
-      if (!v_mean_sub || vx != x)
-        Bail("the two-pass variance is not over x - mean");
-      if (v_mean_sub != mean_sub) {
-        auto vmb = mlir::dyn_cast_or_null<mlir::stablehlo::BroadcastInDimOp>(
-            v_mean_sub.getDefiningOp());
-        if (!vmb) Bail("the variance subtracted mean is not broadcast");
-        ops.push_back(vmb);
-        mlir::Value vmu = PeelKeepReshape(vmb.getOperand(), out_shape, &ops);
-        if (PeelUpcast(MatchMean(vmu, out_shape, ops), &ops) != x)
-          Bail("the variance mean is not over x");
-      }
-      verify_mean_sub_is_x_mean(nullptr);
+    auto mx = mlir::dyn_cast_or_null<mlir::stablehlo::MaxOp>(
+        var_v.getDefiningOp());
+    if (!mx) Bail("the variance is not a clamped moment difference");
+    ops.push_back(mx);
+    mlir::Value diff;
+    for (bool swap : {false, true}) {
+      mlir::Value a = swap ? mx.getRhs() : mx.getLhs();
+      mlir::Value b = swap ? mx.getLhs() : mx.getRhs();
+      std::vector<mlir::Operation*> zops;
+      if (!IsPositiveZeroSplat(b, &zops)) continue;
+      diff = a;
+      ops.insert(ops.end(), zops.begin(), zops.end());
+      break;
     }
+    if (!diff) Bail("the variance clamp is not against zero");
+    auto sub = mlir::dyn_cast_or_null<mlir::stablehlo::SubtractOp>(
+        diff.getDefiningOp());
+    if (!sub) Bail("the variance is not a moment difference");
+    ops.push_back(sub);
+    // E[x^2].
+    MatchSquareOf(PeelUpcast(MatchMean(sub.getLhs(), out_shape, ops), &ops), x,
+                  ops);
+    // E[x]^2 -- and the mean squared here has to be the very mean the normed
+    // value subtracted, or this is some other function of x.
+    auto msq = mlir::dyn_cast_or_null<mlir::stablehlo::MulOp>(
+        sub.getRhs().getDefiningOp());
+    if (!msq || msq.getLhs() != msq.getRhs())
+      Bail("the second moment is not the square of a mean");
+    ops.push_back(msq);
+    mlir::Value mu = msq.getLhs();
+    if (PeelUpcast(MatchMean(mu, out_shape, ops), &ops) != x)
+      Bail("the mean is not over the normed input");
+    auto mb = mlir::dyn_cast_or_null<mlir::stablehlo::BroadcastInDimOp>(
+        mean_sub.getDefiningOp());
+    if (!mb) Bail("the subtracted mean is not broadcast");
+    std::vector<int64_t> ident;
+    for (size_t i = 0; i < R; i++) ident.push_back(static_cast<int64_t>(i));
+    auto bd = mb.getBroadcastDimensions();
+    if (std::vector<int64_t>(bd.begin(), bd.end()) != ident)
+      Bail("the subtracted mean broadcast has the wrong dims");
+    ops.push_back(mb);
+    if (PeelKeepReshape(mb.getOperand(), out_shape, &ops) != mu)
+      Bail("the subtracted mean is not the mean");
   }
 
   ch.x = x;
@@ -920,19 +835,11 @@ std::unique_ptr<RmsNormMatch> MatchRoot(mlir::Operation* op) {
     y = dot.getRhs();
     form = "dot";
   } else {
-    // The broadcast-multiply families.  keras, flax and haiku apply the weight
-    // (and optional LayerNorm bias) in f32 and round after, so the root can be
-    // a convert over either a multiply or a biased add.
+    // The broadcast-multiply families.  keras and flax apply the weight in
+    // f32 and round after, so the root can be that convert; a LayerNorm's
+    // bias makes it an add over the whole thing.
     mlir::Operation* mul_op = op;
-    if (auto cv = mlir::dyn_cast<mlir::stablehlo::ConvertOp>(op)) {
-      mul_op = cv.getOperand().getDefiningOp();
-      if (!mlir::isa_and_nonnull<mlir::stablehlo::MulOp>(mul_op) &&
-          !mlir::isa_and_nonnull<mlir::stablehlo::AddOp>(mul_op))
-        Bail("not a norm downcast");
-      ops.push_back(mul_op);
-      form = "cvt.";
-    }
-    if (auto ad = mlir::dyn_cast<mlir::stablehlo::AddOp>(mul_op)) {
+    if (auto ad = mlir::dyn_cast<mlir::stablehlo::AddOp>(op)) {
       mlir::Operation* inner = nullptr;
       for (bool swap : {false, true}) {
         mlir::Value a = swap ? ad.getRhs() : ad.getLhs();
@@ -951,6 +858,12 @@ std::unique_ptr<RmsNormMatch> MatchRoot(mlir::Operation* op) {
       if (inner == nullptr) Bail("not a norm bias");
       ops.push_back(inner);
       mul_op = inner;
+    } else if (auto cv = mlir::dyn_cast<mlir::stablehlo::ConvertOp>(op)) {
+      mul_op = cv.getOperand().getDefiningOp();
+      if (!mlir::isa_and_nonnull<mlir::stablehlo::MulOp>(mul_op))
+        Bail("not a norm downcast");
+      ops.push_back(mul_op);
+      form = "cvt.";
     }
     auto mul = mlir::dyn_cast<mlir::stablehlo::MulOp>(mul_op);
     if (!mul) Bail("not a multiply");

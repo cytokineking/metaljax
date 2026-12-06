@@ -14,5 +14,5 @@ plugin-native/metal/metal_client.cc, which carries the measurements behind
 the numbers.
 """
 
-__version__ = "0.11.9+fbc3"
+__version__ = "0.11.9+fbc4"
 __all__ = ["__version__"]

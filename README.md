@@ -119,7 +119,9 @@ the JAX ecosystem, this package will be deprecated in its favor.
 pip install metaljax
 ```
 
-Requirements: Apple-silicon Mac, macOS 14+, Python 3.12+, jax 0.11.x
+Requirements: Apple-silicon Mac, macOS matching the vendored MLX runtime
+(`macOS 26.6.2+` for the `fbc1`–`fbc4` MLX 0.32.0 SDK; `macOS 14+` only if the
+vendored MLX runtime is rebuilt for macOS 14.0), Python 3.12+, jax 0.11.x
 (installed automatically). No `mlx` install is needed — the wheel bundles
 its own — and if you do have the public `mlx`, the two coexist. Then
 select the backend per program:
@@ -153,9 +155,10 @@ libmlx_metaljax.dylib         ── our vendored, privately install-named
 ```
 
 - The plugin is self-contained: LLVM/MLIR/StableHLO/absl are linked in and
-  private, and exactly two symbols are exported (`GetPjrtApi` and a
-  callback bridge), so it coexists with TensorFlow-class carriers in one
-  process.
+  private, and only the narrow C surface in `exported_symbols.exp` is exported
+  (`GetPjrtApi`, the host callback bridge, MLX cache/memory-stat helpers, and
+  the `metaljax_fbc_kernels_abi` capability probe), so it coexists with
+  TensorFlow-class carriers in one process.
 - Registration happens through the `jax_plugins` namespace package
   (`src/jax_plugins/metal/`), at **priority −1**: CPU stays the default
   backend unless you opt in via `JAX_PLATFORMS`. That module is also where

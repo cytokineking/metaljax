@@ -4,8 +4,11 @@ Two halves: the **release gates** (steps 0–5 — prove the tree is good, get
 Oleg's greenlight) and the **upload mechanics** (steps 5.5–7 — build, smoke,
 publish).
 
-One wheel covers all supported Pythons — `metaljax-X.Y.Z-py3-none-macosx_14_0_arm64.whl`
-— because the PJRT plugin embeds no CPython at all. **Wheel only, no
+One wheel covers all supported Pythons —
+`metaljax-X.Y.Z-py3-none-macosx_<max_minos_major>_0_arm64.whl` (`macosx_26_0_arm64`
+with the `fbc1`–`fbc4` MLX 0.32.0 `minos 26.6.2` runtime, or `macosx_14_0_arm64`
+when the vendored MLX runtime is rebuilt for macOS 14.0) — because the PJRT
+plugin embeds no CPython at all. **Wheel only, no
 sdist**: the plugin is built with bazel against a pinned XLA workspace and
 links our vendored MLX runtime, none of which an sdist could compile at
 install time.
@@ -180,7 +183,9 @@ and that the dylib inside it is bit-identical to that binary.
 pyproject version disagree (they drifted once). Expect **12 files** and
 ~65 MB: the loader, `metaljax/__init__.py`, the plugin, and the vendored
 MLX runtime (`libmlx_metaljax`, `libjaccl_metaljax`, `mlx.metallib`,
-`VENDOR_STAMP`). The tag must be `py3-none-macosx_14_0_arm64`.
+`VENDOR_STAMP`). The tag must match the highest shipped Mach-O `minos` major
+version (`py3-none-macosx_26_0_arm64` for the `fbc1`–`fbc4` MLX SDK, or
+`py3-none-macosx_14_0_arm64` if rebuilt for macOS 14.0).
 
 Install the wheel **non-editable** into a fresh venv on a *different* Python
 than the one that built it — do this on **3.12 and 3.14**, and note that

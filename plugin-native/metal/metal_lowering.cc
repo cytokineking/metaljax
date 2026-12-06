@@ -6699,6 +6699,73 @@ absl::Status Lowering::LowerCustomCall(mlir::Operation* op) {
     const unsigned want_out = qkvg ? 2 : (bwd ? 4 : 2);
     if (op->getNumOperands() != want_in || op->getNumResults() != want_out)
       return Decline(absl::StrCat("custom call ", target, " arity mismatch"));
+    auto q_ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(0).getType());
+    if (!q_ty || !q_ty.hasStaticShape() || q_ty.getRank() != (qkvg ? 5 : 4))
+      return Decline(absl::StrCat("custom call ", target, " invalid Q/QKVG rank"));
+    if (qkvg && q_ty.getDimSize(2) != 4)
+      return Decline(absl::StrCat("custom call ", target, " QKVG axis 2 must be 4"));
+    const int64_t B = q_ty.getDimSize(0);
+    const int64_t N = q_ty.getDimSize(1);
+    const int64_t H = q_ty.getDimSize(qkvg ? 3 : 2);
+    const int64_t hd = q_ty.getDimSize(qkvg ? 4 : 3);
+    if (hd != 16 && hd != 32)
+      return Decline(absl::StrCat("custom call ", target, " unsupported head_dim"));
+    auto check_shape = [&](mlir::Value val, llvm::ArrayRef<int64_t> want,
+                           const char* label) -> absl::Status {
+      auto ty = mlir::dyn_cast<mlir::RankedTensorType>(val.getType());
+      if (!ty || !ty.hasStaticShape() || ty.getShape() != want)
+        return Decline(absl::StrCat("custom call ", target, " invalid ", label, " shape"));
+      return absl::OkStatus();
+    };
+    const std::array<int64_t, 4> bnhd = {B, N, H, hd};
+    const std::array<int64_t, 5> qkvg_shape = {B, N, 4, H, hd};
+    const std::array<int64_t, 4> l_shape = {B, H, N, 2};
+    const std::array<int64_t, 3> bias_shape = {H, N, N};
+    const std::array<int64_t, 2> gb_shape = {H, hd};
+    auto check_mask = [&](mlir::Value val) -> absl::Status {
+      auto ty = mlir::dyn_cast<mlir::RankedTensorType>(val.getType());
+      if (!ty || !ty.hasStaticShape() || ty.getRank() != 4 ||
+          (ty.getDimSize(0) != 1 && ty.getDimSize(0) != B) ||
+          ty.getDimSize(1) != 1 || ty.getDimSize(2) != 1 ||
+          ty.getDimSize(3) != N)
+        return Decline(absl::StrCat("custom call ", target, " invalid mask shape"));
+      return absl::OkStatus();
+    };
+    if (!qkvg && !bwd) {
+      RETURN_IF_ERROR(check_shape(op->getOperand(1), bnhd, "K"));
+      RETURN_IF_ERROR(check_shape(op->getOperand(2), bnhd, "V"));
+      RETURN_IF_ERROR(check_mask(op->getOperand(3)));
+      RETURN_IF_ERROR(check_shape(op->getOperand(4), bias_shape, "bias"));
+      RETURN_IF_ERROR(check_shape(op->getResult(0), bnhd, "Y"));
+      RETURN_IF_ERROR(check_shape(op->getResult(1), l_shape, "L"));
+    } else if (!qkvg && bwd) {
+      RETURN_IF_ERROR(check_shape(op->getOperand(1), bnhd, "K"));
+      RETURN_IF_ERROR(check_shape(op->getOperand(2), bnhd, "V"));
+      RETURN_IF_ERROR(check_shape(op->getOperand(3), bnhd, "Y"));
+      RETURN_IF_ERROR(check_shape(op->getOperand(4), l_shape, "L"));
+      RETURN_IF_ERROR(check_shape(op->getOperand(5), bnhd, "G"));
+      RETURN_IF_ERROR(check_mask(op->getOperand(6)));
+      RETURN_IF_ERROR(check_shape(op->getOperand(7), bias_shape, "bias"));
+      RETURN_IF_ERROR(check_shape(op->getResult(0), bnhd, "dQ"));
+      RETURN_IF_ERROR(check_shape(op->getResult(1), bnhd, "dK"));
+      RETURN_IF_ERROR(check_shape(op->getResult(2), bnhd, "dV"));
+      RETURN_IF_ERROR(check_shape(op->getResult(3), bias_shape, "dBias"));
+    } else if (qkvg && !bwd) {
+      RETURN_IF_ERROR(check_shape(op->getOperand(1), gb_shape, "gb"));
+      RETURN_IF_ERROR(check_mask(op->getOperand(2)));
+      RETURN_IF_ERROR(check_shape(op->getOperand(3), bias_shape, "bias"));
+      RETURN_IF_ERROR(check_shape(op->getResult(0), bnhd, "Y"));
+      RETURN_IF_ERROR(check_shape(op->getResult(1), l_shape, "L"));
+    } else {
+      RETURN_IF_ERROR(check_shape(op->getOperand(1), gb_shape, "gb"));
+      RETURN_IF_ERROR(check_shape(op->getOperand(2), bnhd, "Y"));
+      RETURN_IF_ERROR(check_shape(op->getOperand(3), l_shape, "L"));
+      RETURN_IF_ERROR(check_shape(op->getOperand(4), bnhd, "G"));
+      RETURN_IF_ERROR(check_mask(op->getOperand(5)));
+      RETURN_IF_ERROR(check_shape(op->getOperand(6), bias_shape, "bias"));
+      RETURN_IF_ERROR(check_shape(op->getResult(0), qkvg_shape, "dQKVG"));
+      RETURN_IF_ERROR(check_shape(op->getResult(1), bias_shape, "dBias"));
+    }
     const char* opname = qkvg
         ? (bwd ? "metaljax.flash_tri_attn_qkvg_bwd" : "metaljax.flash_tri_attn_qkvg_fwd")
         : (bwd ? "metaljax.flash_tri_attn_bwd" : "metaljax.flash_tri_attn_fwd");
@@ -6715,7 +6782,7 @@ absl::Status Lowering::LowerCustomCall(mlir::Operation* op) {
       outs.push_back(Bind(r));
     }
     Emit(opcode, std::move(ins), std::move(outs), {}, std::nullopt,
-         /*taint=*/{});
+         ResultBytes(op));
     return absl::OkStatus();
   }
   if (target == "metaljax_tri_mul_pg4_out_fwd" ||
@@ -6748,7 +6815,7 @@ absl::Status Lowering::LowerCustomCall(mlir::Operation* op) {
       outs.push_back(Bind(r));
     }
     Emit(opcode, std::move(ins), std::move(outs), {}, std::nullopt,
-         /*taint=*/{});
+         ResultBytes(op));
     return absl::OkStatus();
   }
   if (target == "metaljax_haiku_ln_fwd" || target == "metaljax_haiku_ln_bwd") {
@@ -6778,7 +6845,7 @@ absl::Status Lowering::LowerCustomCall(mlir::Operation* op) {
       attrs.push_back(need_param_grads ? 1 : 0);
     }
     Emit(opcode, std::move(ins), std::move(outs), std::move(attrs),
-         std::nullopt, /*taint=*/{});
+         std::nullopt, ResultBytes(op));
     return absl::OkStatus();
   }
   if (target == "metaljax_tri_mul_out_fwd" ||
@@ -6809,7 +6876,7 @@ absl::Status Lowering::LowerCustomCall(mlir::Operation* op) {
       outs.push_back(Bind(r));
     }
     Emit(opcode, std::move(ins), std::move(outs), {}, std::nullopt,
-         /*taint=*/{});
+         ResultBytes(op));
     return absl::OkStatus();
   }
   if (target == "metal_threefry2x32_ffi") {
@@ -6828,7 +6895,7 @@ absl::Status Lowering::LowerCustomCall(mlir::Operation* op) {
       outs.push_back(Bind(r));
     }
     Emit(opcode, std::move(ins), std::move(outs), {}, std::nullopt,
-         /*taint=*/{});
+         ResultBytes(op));
     return absl::OkStatus();
   }
 
