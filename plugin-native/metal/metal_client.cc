@@ -480,10 +480,13 @@ __attribute__((visibility("default"))) size_t metaljax_get_peak_memory() {
 //   bit 1 (0x02): Metal 4 / M5 NAX Flash Triangle Attention
 //   bit 2 (0x04): Round 2 portable kernels (tri_mul_pg4)
 //   bit 3 (0x08): Round 2 Metal 4 NAX kernels (flash_tri_attn_qkvg + D=16)
-//   bit 4 (0x10): Flash Attention v2 ABI (L[B,H,N,2] natural-unit float2 normalizer, bf16 dBpart)
+//   bit 4 (0x10): Flash Attention v2 ABI (L[B,H,N,2] natural-unit float2 normalizer)
+//   bit 5 (0x20): Portable Apple7+ (M1-M5) simdgroup_matrix Flash Triangle Attention
+//                 (D=16/32, separate Q/K/V + fused QKVG+gate, v2 L[B,H,N,2] ABI, O(N^2) dB)
 __attribute__((visibility("default"))) uint32_t metaljax_fbc_kernels_abi() {
   uint32_t caps = 0x1u | 0x4u;
   if (metaljax::Metal4NaxAvailable()) caps |= (0x2u | 0x8u | 0x10u);
+  if (metaljax::SimdgroupFlashAvailable()) caps |= (0x10u | 0x20u);
   return caps;
 }
 }

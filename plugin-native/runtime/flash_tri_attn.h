@@ -11,7 +11,14 @@ namespace metaljax {
 // honoring MLX_METAL_GPU_ARCH overrides).
 bool Metal4NaxAvailable();
 
-// Native M5 NAX Flash Triangle Attention (D == 16 or 32, BF16 Q/K/V/mask/bias).
+// Runtime check for portable Apple7+ (M1-M5 / g13+) simdgroup_matrix Flash
+// Triangle Attention (uses simdgroup_half8x8 on M1/M2 g13-g14 and
+// simdgroup_bfloat8x8 on M3+ g15+, honoring MLX_METAL_GPU_ARCH overrides).
+bool SimdgroupFlashAvailable();
+
+// Flash Triangle Attention (D == 16 or 32, BF16 Q/K/V/mask/bias).
+// Dispatches to Metal 4 NAX on M5+ or portable simdgroup_matrix on M1-M4
+// (forceable on M5 via METALJAX_FORCE_SIMDGROUP_FLASH=1).
 // Inputs (fwd): Q[B,N,H,D], K[B,N,H,D], V[B,N,H,D], mask[Bm,1,1,N], bias[H,N,N]
 // Outputs (fwd): Y[B,N,H,D] (bf16), L[B,H,N,2] (f32: {row_m (natural units), inv_row_sum})
 std::vector<mlx::core::array> FlashTriAttnForward(
