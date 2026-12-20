@@ -9,6 +9,7 @@ Licensed under the Apache License, Version 2.0.
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -695,22 +696,28 @@ MetalExecutable::GetCompiledMemoryStats() const {
       }
     }
   }
+  auto sat_add = [](int64_t a, int64_t b) -> int64_t {
+    if (a <= 0) return b > 0 ? b : 0;
+    if (b <= 0) return a;
+    constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+    return a > kMax - b ? kMax : a + b;
+  };
   if (lowered_->program != nullptr) {
     const Program::TapeMemoryStats ts = lowered_->program->memory_stats();
     stats.temp_size_in_bytes = ts.peak_temp_bytes;
     stats.total_allocation_bytes =
-        ts.total_alloc_bytes + ts.constant_bytes;
+        sat_add(ts.total_alloc_bytes, ts.constant_bytes);
     stats.indefinite_allocations = ts.indefinite_allocations;
     const int64_t io_live =
-        std::max<int64_t>(0, stats.argument_size_in_bytes +
-                                 stats.output_size_in_bytes -
+        std::max<int64_t>(0, sat_add(stats.argument_size_in_bytes,
+                                     stats.output_size_in_bytes) -
                                  stats.alias_size_in_bytes);
     stats.peak_memory_in_bytes =
-        io_live + ts.constant_bytes + ts.peak_temp_bytes;
+        sat_add(io_live, sat_add(ts.constant_bytes, ts.peak_temp_bytes));
   } else {
     stats.peak_memory_in_bytes =
-        std::max<int64_t>(0, stats.argument_size_in_bytes +
-                                 stats.output_size_in_bytes -
+        std::max<int64_t>(0, sat_add(stats.argument_size_in_bytes,
+                                     stats.output_size_in_bytes) -
                                  stats.alias_size_in_bytes);
   }
   stats.total_size_in_bytes = stats.peak_memory_in_bytes;
@@ -720,11 +727,17 @@ MetalExecutable::GetCompiledMemoryStats() const {
 
 absl::StatusOr<absl::flat_hash_map<std::string, xla::PjRtValueType>>
 MetalExecutable::GetCostAnalysis() const {
-  auto bytes = [](const std::vector<ValueSpec>& specs) {
+  auto sat_add = [](int64_t a, int64_t b) -> int64_t {
+    if (a <= 0) return b > 0 ? b : 0;
+    if (b <= 0) return a;
+    constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+    return a > kMax - b ? kMax : a + b;
+  };
+  auto bytes = [&](const std::vector<ValueSpec>& specs) {
     int64_t total = 0;
     for (const ValueSpec& spec : specs)
-      total += spec.element_count() *
-               static_cast<int64_t>(spec.dtype.size());
+      total = sat_add(
+          total, spec.element_count() * static_cast<int64_t>(spec.dtype.size()));
     return total;
   };
   const int64_t arg_bytes = bytes(lowered_->parameters);
@@ -732,8 +745,11 @@ MetalExecutable::GetCostAnalysis() const {
   const Program::TapeMemoryStats ts =
       lowered_->program != nullptr ? lowered_->program->memory_stats()
                                    : Program::TapeMemoryStats{};
-  const int64_t peak_bytes = arg_bytes + res_bytes + ts.constant_bytes +
-                             ts.peak_temp_bytes;
+  const int64_t peak_bytes = sat_add(
+      sat_add(arg_bytes, res_bytes),
+      sat_add(ts.constant_bytes, ts.peak_temp_bytes));
+  const int64_t total_alloc_bytes =
+      sat_add(ts.total_alloc_bytes, ts.constant_bytes);
   const int64_t foot_b = ri_phys_footprint_now();
   const int64_t peak_foot_b = ri_lifetime_max_phys_footprint();
   // FLOAT, every one of them: the C API carries a cost property as a float and
@@ -746,8 +762,7 @@ MetalExecutable::GetCostAnalysis() const {
       {"metaljax_temp_bytes", static_cast<float>(ts.peak_temp_bytes)},
       {"metaljax_constant_bytes", static_cast<float>(ts.constant_bytes)},
       {"metaljax_peak_memory_bytes", static_cast<float>(peak_bytes)},
-      {"metaljax_total_alloc_bytes",
-       static_cast<float>(ts.total_alloc_bytes + ts.constant_bytes)},
+      {"metaljax_total_alloc_bytes", static_cast<float>(total_alloc_bytes)},
       {"metaljax_indefinite_allocs",
        static_cast<float>(ts.indefinite_allocations)},
       {"metaljax_output_copies", static_cast<float>(lowered_->num_copies)},

@@ -96,6 +96,7 @@ const NamedOp kOpNames[] = {
     {"stablehlo.reduce.generic", kGenericReduce},
     {"stablehlo.reduce_window", kReduceWindow},
     {"stablehlo.dot_general", kDotGeneral},
+    {"metaljax.addmm", kAddMm},
     {"stablehlo.bitcast_convert", kBitcastConvert},
     {"stablehlo.dynamic_slice", kDynamicSlice},
     {"stablehlo.dynamic_update_slice", kDynamicUpdateSlice},

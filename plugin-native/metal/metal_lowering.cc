@@ -917,6 +917,7 @@ const bool kDotBatched = EnvOn("METALJAX_DOT_BATCHED");
 const bool kCsePass = EnvOn("METALJAX_CSE");
 const bool kCseComm = EnvOn("METALJAX_CSE_COMM");
 const bool kPeepholePass = EnvOn("METALJAX_PEEPHOLE");
+const bool kFuseAddMm = EnvOn("METALJAX_FUSE_ADDMM");
 const bool kChunkUseTapeCost = [] {
   const char* v = std::getenv("METALJAX_CHUNK_USE_TAPE_COST");
   return v != nullptr && std::string(v) == "1";
@@ -993,6 +994,7 @@ bool FoldableOp(int op) {
     case kGdnStep:
     case kApproxTopK:
     case kConv:
+    case kAddMm:
     case kConstant:
       return false;
     default:
@@ -3066,6 +3068,7 @@ class Lowering {
   // METALJAX_FOLD=0 restore the literal tape exactly.
   void CsePass(std::vector<int>& outputs);
   void PeepholePass(std::vector<int>& outputs);
+  void AddMmPass(const std::vector<int>& outputs);
   void FoldConstants(std::vector<int>& outputs);
   void DcePass(const std::vector<int>& outputs);
 
@@ -10038,6 +10041,310 @@ void Lowering::PeepholePass(std::vector<int>& outputs) {
   }
 }
 
+// Fuse kAdd(kDotGeneral(lhs, rhs), bias) (and commuted) into kAddMm backed by
+// mlx::core::addmm (steel_gemm_fused / steel_gemm_fused_nax with alpha=1,
+// beta=1). Guarded by METALJAX_FUSE_ADDMM (default 1).
+//
+// Peels non-transposing kBroadcastInDim on bias so mx::compile does not lose
+// the compact bias shape (MLX #2585). Conservative: requires exact matching
+// real-float dtype (bf16/f16/f32) across all operands/outputs, static
+// positive shapes fitting in int32, kind=0, bside=0, k>1 (k=1 stays as a
+// fusable multiply+add), and a single-consumer dot output not returned.
+void Lowering::AddMmPass(const std::vector<int>& outputs) {
+  if (!kFuseAddMm || entries_.empty()) return;
+  static const auto* code_to_name = [] {
+    auto* m = new absl::flat_hash_map<int64_t, std::string>();
+    for (const std::pair<std::string, int>& kv : dtype_codes())
+      m->emplace(kv.second, kv.first);
+    return m;
+  }();
+  auto is_real_float_name = [](const std::string& dt) {
+    return dt == "bf16" || dt == "f16" || dt == "f32";
+  };
+  auto is_plain = [](const Pending& p) {
+    return !p.payload.has_value() && p.regions.empty() && !p.host && !p.msl &&
+           p.regrid < 0 && p.outs.size() == 1 && PurePassOp(p.op);
+  };
+  auto safe_prod = [](const std::vector<int64_t>& dims, size_t lo,
+                      size_t hi) -> int64_t {
+    if (lo > hi || hi > dims.size()) return -1;
+    __int128 acc = 1;
+    for (size_t i = lo; i < hi; i++) {
+      if (dims[i] <= 0) return -1;
+      acc *= static_cast<__int128>(dims[i]);
+      if (acc > std::numeric_limits<int64_t>::max()) return -1;
+    }
+    return static_cast<int64_t>(acc);
+  };
+  auto fits_i32 = [](int64_t v) {
+    return v > 0 && v <= std::numeric_limits<int>::max();
+  };
+
+  std::vector<int> def(nslots_, -1);
+  std::vector<int64_t> uses(nslots_, 0);
+  for (size_t i = 0; i < entries_.size(); i++) {
+    const Pending& e = entries_[i];
+    for (int s : e.ins)
+      if (s >= 0 && s < nslots_) uses[static_cast<size_t>(s)]++;
+    for (int o : e.outs)
+      if (o >= 0 && o < nslots_) def[static_cast<size_t>(o)] = static_cast<int>(i);
+  }
+  for (int s : outputs)
+    if (s >= 0 && s < nslots_) uses[static_cast<size_t>(s)]++;
+
+  auto dtype_of_slot = [&](int s) -> const std::string* {
+    auto it = slot_dtype_.find(s);
+    return it == slot_dtype_.end() ? nullptr : &it->second;
+  };
+  auto shape_of_slot = [&](int s) -> const std::vector<int64_t>* {
+    auto it = slot_shape_.find(s);
+    return it == slot_shape_.end() ? nullptr : &it->second;
+  };
+
+  // Match a non-transposing kBroadcastInDim's interim shape (already aligned
+  // to out_shape) to a lossless reshape target broadcast-compatible with
+  // {M, N} (b == 1) or {B, M, N} (b > 1).
+  auto match_interim_bias = [&](const std::vector<int64_t>& interim,
+                                const std::vector<int64_t>& out_shape,
+                                int64_t b, int64_t m, int64_t n,
+                                std::vector<int64_t>& target) -> bool {
+    const size_t r = out_shape.size();
+    if (interim.size() != r || r == 0) return false;
+    int64_t iprod = 1;
+    for (size_t i = 0; i < r; i++) {
+      if (interim[i] <= 0 || out_shape[i] <= 0) return false;
+      if (interim[i] != 1 && interim[i] != out_shape[i]) return false;
+      if (iprod > std::numeric_limits<int64_t>::max() / interim[i]) return false;
+      iprod *= interim[i];
+    }
+    auto all_one = [&](size_t lo, size_t hi) {
+      for (size_t i = lo; i < hi; i++)
+        if (interim[i] != 1) return false;
+      return true;
+    };
+    auto all_eq = [&](size_t lo, size_t hi) {
+      for (size_t i = lo; i < hi; i++)
+        if (interim[i] != out_shape[i]) return false;
+      return true;
+    };
+
+    // 1. Scalar / 1-element bias -> [1].
+    if (iprod == 1) {
+      target = {1};
+      return true;
+    }
+    // 2. Suffix [N] bias -> [N] (covers all Haiku Linear layers).
+    for (size_t s = 0; s < r; s++) {
+      if (all_one(0, s) && all_eq(s, r) && safe_prod(out_shape, s, r) == n) {
+        target = {n};
+        return true;
+      }
+    }
+    // 3. Row bias [M, 1] when b == 1.
+    if (b == 1) {
+      for (size_t s1 = 0; s1 < r; s1++) {
+        for (size_t s2 = s1 + 1; s2 <= r; s2++) {
+          if (all_one(0, s1) && all_eq(s1, s2) && all_one(s2, r) &&
+              safe_prod(out_shape, s1, s2) == m &&
+              safe_prod(out_shape, s2, r) == n) {
+            target = {m, 1};
+            return true;
+          }
+        }
+      }
+    }
+    // 4. Exact [M, N] (or [1, M, N] when b > 1).
+    for (size_t s = 0; s < r; s++) {
+      if (all_one(0, s) && all_eq(s, r) && safe_prod(out_shape, s, r) == m * n) {
+        target = {m, n};
+        return true;
+      }
+    }
+    // 5. Batched [B, 1, N] or [B, M, 1] or [B, M, N] when b > 1.
+    if (b > 1) {
+      for (size_t s1 = 1; s1 < r; s1++) {
+        if (safe_prod(out_shape, 0, s1) != b || !all_eq(0, s1)) continue;
+        for (size_t s2 = s1; s2 <= r; s2++) {
+          if (safe_prod(out_shape, s1, s2) != m) continue;
+          if (safe_prod(out_shape, s2, r) != n) continue;
+          if (all_one(s1, s2) && all_eq(s2, r)) {
+            target = {b, 1, n};
+            return true;
+          }
+          if (all_eq(s1, s2) && all_one(s2, r)) {
+            target = {b, m, 1};
+            return true;
+          }
+          if (all_eq(s1, s2) && all_eq(s2, r)) {
+            target = {b, m, n};
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+
+  int64_t fused = 0, peeled = 0, exact = 0;
+  for (size_t i = 0; i < entries_.size(); i++) {
+    Pending& add = entries_[i];
+    if (!is_plain(add) || add.op != kAdd || add.ins.size() != 2) continue;
+
+    auto find_dot = [&](int slot) -> const Pending* {
+      if (slot < 0 || slot >= nslots_) return nullptr;
+      if (uses[static_cast<size_t>(slot)] != 1) return nullptr;
+      const int di = def[static_cast<size_t>(slot)];
+      if (di < 0 || static_cast<size_t>(di) >= i) return nullptr;
+      const Pending& p = entries_[static_cast<size_t>(di)];
+      if (!is_plain(p) || p.op != kDotGeneral || p.ins.size() != 2 ||
+          p.attrs.size() < 13)
+        return nullptr;
+      return &p;
+    };
+
+    const Pending* dot = find_dot(add.ins[0]);
+    int bias_slot = add.ins[1];
+    if (!dot) {
+      dot = find_dot(add.ins[1]);
+      bias_slot = add.ins[0];
+    }
+    if (!dot) continue;
+
+    // Decode kDotGeneral attrs:
+    // [lrank, lperm..., rrank, rperm..., B, M, K, N, out_dtype,
+    //  out_rank, out_shape..., kind, chunk, bside, bgroups, btail]
+    const std::vector<int64_t>& da = dot->attrs;
+    const int64_t lrank = da[0];
+    if (lrank < 0 || static_cast<size_t>(1 + lrank) >= da.size()) continue;
+    const size_t rrank_pos = static_cast<size_t>(1 + lrank);
+    const int64_t rrank = da[rrank_pos];
+    if (rrank < 0) continue;
+    size_t p = rrank_pos + static_cast<size_t>(1 + rrank);
+    if (p + 11 > da.size()) continue;
+    const int64_t b = da[p++];
+    const int64_t m = da[p++];
+    const int64_t k = da[p++];
+    const int64_t n = da[p++];
+    const int64_t out_dt_code = da[p++];
+    const int64_t out_rank = da[p++];
+    if (out_rank <= 0 || p + static_cast<size_t>(out_rank) + 5 != da.size())
+      continue;
+    std::vector<int64_t> out_shape(
+        da.begin() + static_cast<std::ptrdiff_t>(p),
+        da.begin() + static_cast<std::ptrdiff_t>(p + out_rank));
+    p += static_cast<size_t>(out_rank);
+    const int64_t kind = da[p++];
+    p++;  // chunk
+    const int64_t bside = da[p++];
+    // Only plain float matmul with K > 1 (K=1 stays as fusable mul+add).
+    if (kind != 0 || bside != 0) continue;
+    if (!fits_i32(b) || !fits_i32(m) || !fits_i32(k) || !fits_i32(n) || k <= 1)
+      continue;
+    // Guard against m*n overflow in match_interim_bias and out_shape check.
+    if (m > std::numeric_limits<int64_t>::max() / n) continue;
+    const int64_t mn = m * n;
+    if (b > std::numeric_limits<int64_t>::max() / mn) continue;
+    if (safe_prod(out_shape, 0, out_shape.size()) != b * mn) continue;
+
+    // Require identical real floating dtype across lhs, rhs, dot_out, add_out.
+    auto dt_it = code_to_name->find(out_dt_code);
+    const std::string* l_dt = dtype_of_slot(dot->ins[0]);
+    const std::string* r_dt = dtype_of_slot(dot->ins[1]);
+    const std::string* add_dt = dtype_of_slot(add.outs[0]);
+    const std::string* b_dt = dtype_of_slot(bias_slot);
+    if (dt_it == code_to_name->end() || !is_real_float_name(dt_it->second))
+      continue;
+    const std::string& dt = dt_it->second;
+    if (!l_dt || !r_dt || !add_dt || !b_dt || *l_dt != dt || *r_dt != dt ||
+        *add_dt != dt || *b_dt != dt)
+      continue;
+
+    int raw_bias = bias_slot;
+    bool did_peel = false;
+    std::vector<int64_t> bias_target;
+
+    // Attempt to peel a non-transposing kBroadcastInDim on bias so mx::addmm
+    // receives the compact bias vector directly.
+    const int bdef = (bias_slot >= 0 && bias_slot < nslots_)
+                         ? def[static_cast<size_t>(bias_slot)]
+                         : -1;
+    if (bdef >= 0 && static_cast<size_t>(bdef) < i) {
+      const Pending& bp = entries_[static_cast<size_t>(bdef)];
+      if (is_plain(bp) && bp.op == kBroadcastInDim && bp.ins.size() == 1 &&
+          bp.attrs.size() >= 3 && bp.attrs[0] == 0) {
+        const int64_t ir = bp.attrs[1];
+        const size_t or_pos = static_cast<size_t>(2 + ir);
+        if (ir >= 0 && or_pos < bp.attrs.size()) {
+          const int64_t orank = bp.attrs[or_pos];
+          if (orank == out_rank &&
+              bp.attrs.size() == or_pos + 1 + static_cast<size_t>(2 * orank)) {
+            const size_t int_off = or_pos + 1;
+            const size_t out_off = int_off + static_cast<size_t>(orank);
+            std::vector<int64_t> interim(
+                bp.attrs.begin() + static_cast<std::ptrdiff_t>(int_off),
+                bp.attrs.begin() + static_cast<std::ptrdiff_t>(out_off));
+            bool out_eq = true;
+            for (int64_t d = 0; d < orank; d++)
+              out_eq = out_eq &&
+                       bp.attrs[out_off + static_cast<size_t>(d)] ==
+                           out_shape[static_cast<size_t>(d)];
+            const std::string* rb_dt = dtype_of_slot(bp.ins[0]);
+            const std::vector<int64_t>* rb_sh = shape_of_slot(bp.ins[0]);
+            std::vector<int64_t> cand_target;
+            if (out_eq && rb_dt && *rb_dt == dt && rb_sh &&
+                match_interim_bias(interim, out_shape, b, m, n, cand_target)) {
+              const int64_t rb_prod = safe_prod(*rb_sh, 0, rb_sh->size());
+              const int64_t tg_prod =
+                  safe_prod(cand_target, 0, cand_target.size());
+              if (rb_prod > 0 && rb_prod == tg_prod && fits_i32(rb_prod)) {
+                raw_bias = bp.ins[0];
+                bias_target = std::move(cand_target);
+                did_peel = true;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (!did_peel) {
+      const std::vector<int64_t>* bs = shape_of_slot(bias_slot);
+      if (!bs || *bs != out_shape) continue;
+      if (b == 1) {
+        bias_target = {m, n};
+      } else {
+        bias_target = {b, m, n};
+      }
+    }
+
+    // Rewrite add in-place to kAddMm(lhs, rhs, raw_bias).
+    // DcePass runs immediately afterwards and drops the orphaned dot (and any
+    // peeled kBroadcastInDim whose use count hits zero).
+    const int lhs_slot = dot->ins[0];
+    const int rhs_slot = dot->ins[1];
+    std::vector<int64_t> na = da;
+    na.push_back(static_cast<int64_t>(bias_target.size()));
+    na.insert(na.end(), bias_target.begin(), bias_target.end());
+    add.op = kAddMm;
+    add.ins = {lhs_slot, rhs_slot, raw_bias};
+    add.attrs = std::move(na);
+    fused++;
+    if (did_peel) {
+      peeled++;
+    } else {
+      exact++;
+    }
+  }
+  if (kDebug && fused > 0) {
+    std::fprintf(stderr,
+                 "[metaljax-native] addmm_fused=%lld (bcast_peeled=%lld "
+                 "exact=%lld)\n",
+                 static_cast<long long>(fused),
+                 static_cast<long long>(peeled),
+                 static_cast<long long>(exact));
+  }
+}
+
 // P30: evaluate the argument-independent subgraphs of a region frame once and
 // replace them with payload constants.  The classification walks only the
 // BOUNDARY -- const slots read by dynamic entries or returned: an entry there
@@ -10262,7 +10569,9 @@ void Lowering::FoldConstants(std::vector<int>& outputs) {
 // P30: drop pure entries nothing reads -- what CSE and folding leave behind
 // (a merged table's splat feeders), and any dead code jax shipped.
 void Lowering::DcePass(const std::vector<int>& outputs) {
-  if ((!kCsePass && !kFoldPass && !kPeepholePass) || entries_.empty()) return;
+  if ((!kCsePass && !kFoldPass && !kPeepholePass && !kFuseAddMm) ||
+      entries_.empty())
+    return;
   absl::flat_hash_set<int> live(outputs.begin(), outputs.end());
   std::vector<char> keep(entries_.size(), 0);
   int64_t dropped = 0;
@@ -10313,6 +10622,7 @@ absl::StatusOr<Lowering::Built> Lowering::Finish(
   FoldConstants(outs);
   PeepholePass(outs);
   CsePass(outs);
+  AddMmPass(outs);
   DcePass(outs);
 
   // T2: the traced op count of what SURVIVED the passes -- one per entry,

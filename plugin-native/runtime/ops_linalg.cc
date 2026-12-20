@@ -163,6 +163,52 @@ bool Program::step_linalg(const Entry& e,
       break;
     }
 
+    case kAddMm: {
+      size_t p = 0;
+      int64_t lrank = at[p++];
+      std::vector<int> lperm = axes(at, p, lrank);
+      p += static_cast<size_t>(lrank);
+      int64_t rrank = at[p++];
+      std::vector<int> rperm = axes(at, p, rrank);
+      p += static_cast<size_t>(rrank);
+      int64_t b = at[p++], m = at[p++], k = at[p++], n = at[p++];
+      mx::Dtype out_dt = dtype_of(at[p++]);
+      int64_t out_rank = at[p++];
+      mx::Shape out_shape = shape(at, p, out_rank);
+      p += static_cast<size_t>(out_rank);
+      p += 5;  // kind, chunk, bside, bgroups, btail
+      int64_t bias_rank = at[p++];
+      mx::Shape bias_shape = shape(at, p, bias_rank);
+      p += static_cast<size_t>(bias_rank);
+
+      if (b * m * n == 0) {
+        env[e.outs[0]] = mx::zeros(out_shape, out_dt);
+        break;
+      }
+      mx::array l = is_identity_perm(lperm) ? in(0) : mx::transpose(in(0), lperm);
+      mx::array r = is_identity_perm(rperm) ? in(1) : mx::transpose(in(1), rperm);
+      mx::array c = in(2);
+      if (l.dtype() != out_dt) l = mx::astype(l, out_dt);
+      if (r.dtype() != out_dt) r = mx::astype(r, out_dt);
+      if (c.dtype() != out_dt) c = mx::astype(c, out_dt);
+      if (c.shape() != bias_shape) c = mx::reshape(c, bias_shape);
+      mx::array a_mat = b == 1
+                            ? mx::reshape(l, mx::Shape{static_cast<int>(m),
+                                                       static_cast<int>(k)})
+                            : mx::reshape(l, mx::Shape{static_cast<int>(b),
+                                                       static_cast<int>(m),
+                                                       static_cast<int>(k)});
+      mx::array b_mat = b == 1
+                            ? mx::reshape(r, mx::Shape{static_cast<int>(k),
+                                                       static_cast<int>(n)})
+                            : mx::reshape(r, mx::Shape{static_cast<int>(b),
+                                                       static_cast<int>(k),
+                                                       static_cast<int>(n)});
+      mx::array o = mx::addmm(c, a_mat, b_mat, 1.0f, 1.0f);
+      env[e.outs[0]] = (o.shape() == out_shape) ? o : mx::reshape(o, out_shape);
+      break;
+    }
+
     default:
       return false;
   }

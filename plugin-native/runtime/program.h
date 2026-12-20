@@ -113,6 +113,7 @@ enum Op : int {
   kReverse,
   // data / structured
   kConstant, kReduce, kArgReduce, kGenericReduce, kReduceWindow, kDotGeneral,
+  kAddMm,
   kBitcastConvert, kDynamicSlice, kDynamicUpdateSlice, kSort, kLexSort, kTopK,
   kApproxTopK,
   kGather, kScatter, kSelectAndScatter, kRng, kConv,
@@ -584,6 +585,12 @@ inline bool is_identity_perm(const std::vector<int>& p) {
 //                       reads that operand where it lies instead of copying
 //                       it into the plain merge: 0 off, 1 the rhs (viewed
 //                       [B, G, K, Ntail]), 2 the lhs ([B, G, Mtail, K])
+//   kAddMm              [<exact kDotGeneral attrs (kind=0, bside=0)>,
+//                        bias_rank, bias_shape...]
+//                       ins [lhs, rhs, bias]; D = bias + lhs @ rhs via
+//                       mx::addmm (alpha=1, beta=1) with bias reshaped to
+//                       bias_shape (un-broadcasted view when peeled from
+//                       kBroadcastInDim, avoiding MLX compile materialization)
 //   kBitcastConvert     [dtype, kind]           kind: 0 same width,
 //                                               1 narrowing, 2 widening
 //                       [dtype, kind, rank, out shape..., bits] for a
