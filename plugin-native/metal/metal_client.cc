@@ -199,8 +199,17 @@ bool EnvFlag(const char* name) {
       mx::set_compile_mode(mx::CompileMode::disabled);
     }
   }
-  ::setenv("MLX_MAX_OPS_PER_BUFFER", "800", /*overwrite=*/0);
-  ::setenv("MLX_MAX_MB_PER_BUFFER", "512", /*overwrite=*/0);
+  // METALJAX_CBUF_OPS / METALJAX_CBUF_MB set the plugin's default MLX command-
+  // buffer cadence (overridable by either METALJAX_CBUF_* or MLX_MAX_*).
+  // Default 100 ops / 128 MB (M5 Max AF2 N=192 grad: gpu_idle 227 -> 89 ms and
+  // peak memory 9.99 -> 3.09 GiB vs 800/512; vendored MLX carries PR #4099
+  // fence fix so all budgets pass command-buffer detectors).
+  const char* cbuf_ops = std::getenv("METALJAX_CBUF_OPS");
+  const char* cbuf_mb = std::getenv("METALJAX_CBUF_MB");
+  ::setenv("MLX_MAX_OPS_PER_BUFFER",
+           (cbuf_ops && *cbuf_ops) ? cbuf_ops : "100", /*overwrite=*/0);
+  ::setenv("MLX_MAX_MB_PER_BUFFER",
+           (cbuf_mb && *cbuf_mb) ? cbuf_mb : "128", /*overwrite=*/0);
   // METALJAX_CBUF_BYTES=transient|inputs (default `inputs`): WHICH bytes the
   // 512 MB budget above counts.
   //

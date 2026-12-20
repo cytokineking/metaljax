@@ -915,6 +915,12 @@ const int64_t kCompileBytes =
 // arm's [B, K, N] merge.  See LowerDotGeneral for the three conditions.
 const bool kDotBatched = EnvOn("METALJAX_DOT_BATCHED");
 const bool kCsePass = EnvOn("METALJAX_CSE");
+const bool kCseComm = EnvOn("METALJAX_CSE_COMM");
+const bool kPeepholePass = EnvOn("METALJAX_PEEPHOLE");
+const bool kChunkUseTapeCost = [] {
+  const char* v = std::getenv("METALJAX_CHUNK_USE_TAPE_COST");
+  return v != nullptr && std::string(v) == "1";
+}();
 const bool kFoldPass = EnvOn("METALJAX_FOLD");
 const int64_t kFoldMaxMb = EnvInt("METALJAX_FOLD_MAX_MB", 96);
 const int64_t kFoldTotalMb = EnvInt("METALJAX_FOLD_TOTAL_MB", 256);
@@ -3059,6 +3065,7 @@ class Lowering {
   // `DcePass` drops pure entries nothing reads.  METALJAX_CSE=0 /
   // METALJAX_FOLD=0 restore the literal tape exactly.
   void CsePass(std::vector<int>& outputs);
+  void PeepholePass(std::vector<int>& outputs);
   void FoldConstants(std::vector<int>& outputs);
   void DcePass(const std::vector<int>& outputs);
 
@@ -3244,7 +3251,18 @@ class Lowering {
 
   absl::StatusOr<int> Slot(mlir::Value v);
   int Bind(mlir::Value v);
-  void Alias(mlir::Value v, int slot) { slots_[v] = slot; }
+  void Alias(mlir::Value v, int slot) {
+    slots_[v] = slot;
+    if (slot_dtype_.find(slot) == slot_dtype_.end()) {
+      if (auto el = ElementName(v); el.has_value()) slot_dtype_[slot] = *el;
+    }
+    if (row_blocked_ == nullptr && slot_shape_.find(slot) == slot_shape_.end()) {
+      if (auto t = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
+          t && t.hasStaticShape()) {
+        slot_shape_[slot].assign(t.getShape().begin(), t.getShape().end());
+      }
+    }
+  }
   absl::StatusOr<int> Opcode(absl::string_view name);
 
   void Emit(int op, std::vector<int> ins, std::vector<int> outs,
@@ -3427,6 +3445,8 @@ class Lowering {
   // 0-arg @main (a checkpoint restore) must not be materialized at lower
   // time.
   bool region_ = false;
+  absl::flat_hash_map<int, std::string> slot_dtype_;
+  absl::flat_hash_map<int, std::vector<int64_t>> slot_shape_;
   std::vector<Pending> entries_;
   // T2: this frame's post-pass tape cost -- `Finish` sums 1 + `trace_cost`
   // over what survived CSE/fold/DCE.  `LowerBlock` publishes it in
@@ -3526,6 +3546,13 @@ absl::StatusOr<int> Lowering::Slot(mlir::Value v) {
 int Lowering::Bind(mlir::Value v) {
   const int s = nslots_++;
   slots_[v] = s;
+  if (auto el = ElementName(v); el.has_value()) slot_dtype_[s] = *el;
+  if (row_blocked_ == nullptr) {
+    if (auto t = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
+        t && t.hasStaticShape()) {
+      slot_shape_[s].assign(t.getShape().begin(), t.getShape().end());
+    }
+  }
   return s;
 }
 
@@ -7481,8 +7508,9 @@ absl::Status Lowering::LowerWhile(mlir::Operation* op) {
   // failed at run time, and the executor keeps the same memory itself
   // (`Program::set_no_chunk`, `Program::drop_compiled`).  Empty at lowering on
   // both engines, which is what a tape diff compares.
+  const int64_t chunk_cost = kChunkUseTapeCost ? gate_cost : cost;
   const int64_t chunkable =
-      (kCompileEnabled && cost <= kChunkMaxCost && pure) ? 1 : 0;
+      (kCompileEnabled && chunk_cost <= kChunkMaxCost && pure) ? 1 : 0;
   // The byte bound on a chunk (kChunkBytesMb / kChunkAccMb above): the
   // iterations whose traffic, net of the write-only accumulators, fits the
   // budget, floored at 2 -- and withheld when the accumulators themselves
@@ -9678,7 +9706,14 @@ void Lowering::CsePass(std::vector<int>& outputs) {
     std::string key;
     key.reserve(24 + e.ins.size() * 4 + e.attrs.size() * 6);
     absl::StrAppend(&key, e.op, "|");
-    for (int s : e.ins) absl::StrAppend(&key, s, ",");
+    if (kCseComm && e.ins.size() == 2 &&
+        (e.op == kAdd || e.op == kMultiply || e.op == kAnd || e.op == kOr ||
+         e.op == kXor) &&
+        e.ins[0] > e.ins[1]) {
+      absl::StrAppend(&key, e.ins[1], ",", e.ins[0], ",");
+    } else {
+      for (int s : e.ins) absl::StrAppend(&key, s, ",");
+    }
     absl::StrAppend(&key, "|");
     for (int64_t a : e.attrs) absl::StrAppend(&key, a, ",");
     absl::StrAppend(&key, "|");
@@ -9708,6 +9743,299 @@ void Lowering::CsePass(std::vector<int>& outputs) {
   if (kDebug && merged > 0)
     std::fprintf(stderr, "[metaljax-native] cse: merged %lld entries\n",
                  static_cast<long long>(merged));
+}
+
+// K3: exact tape peephole consolidation (METALJAX_PEEPHOLE=1, default ON).
+// Eliminates redundant non-fusable movement/cast chains that break mx::compile
+// fusion groups or trigger extra Metal dispatches, using existing opcodes only:
+//   1. kTranspose(kTranspose(x, p1), p2) -> kTranspose(x, p1 o p2) or x
+//   2. kReshape(kReshape(x, s1), s2) -> kReshape(x, s2) or x (when s2 == shape(x))
+//   3. kTranspose absorbed into kDotGeneral lperm/rperm (respecting bside)
+//   4. Lossless widen-narrow kConvert round-trip (bf16/f16 -> f32 -> same) -> x
+//   5. kBroadcastInDim(kBroadcastInDim(x)) (do_t==0, monotonic insert) -> single
+//      (retains mx::reshape(x, interim) barrier against thread-unsafe leaf bug)
+//   6. Stride-1 kSlice(kSlice(x)) -> single kSlice(x)
+// Also reports addmm-candidates under METALJAX_DEBUG=1.
+void Lowering::PeepholePass(std::vector<int>& outputs) {
+  if (!kPeepholePass || entries_.empty()) return;
+  static const auto* code_to_name = [] {
+    auto* m = new absl::flat_hash_map<int64_t, std::string>();
+    for (const std::pair<std::string, int>& kv : dtype_codes())
+      m->emplace(kv.second, kv.first);
+    return m;
+  }();
+  std::vector<int> remap(nslots_);
+  for (int i = 0; i < nslots_; i++) remap[i] = i;
+  std::vector<int> def(nslots_, -1);
+  std::vector<Pending> kept;
+  kept.reserve(entries_.size());
+  int64_t folds_tr = 0, folds_reshape = 0, folds_dot_t = 0;
+  int64_t folds_cvt = 0, folds_bcast = 0, folds_slice = 0;
+  int64_t addmm_bcast = 0, addmm_exact = 0;
+
+  auto prev_of = [&](int s) -> const Pending* {
+    if (s < 0 || s >= nslots_) return nullptr;
+    const int d = def[s];
+    if (d < 0 || static_cast<size_t>(d) >= kept.size()) return nullptr;
+    return &kept[static_cast<size_t>(d)];
+  };
+  auto is_plain = [](const Pending& p) {
+    return !p.payload.has_value() && p.regions.empty() && !p.host && !p.msl &&
+           p.regrid < 0 && p.outs.size() == 1 && PurePassOp(p.op);
+  };
+
+  for (Pending& e : entries_) {
+    for (int& s : e.ins) s = remap[s];
+    if (!is_plain(e)) {
+      kept.push_back(std::move(e));
+      continue;
+    }
+
+    bool bypassed = false;
+    if (e.op == kTranspose && e.ins.size() == 1 && !e.attrs.empty()) {
+      const int64_t rank = e.attrs[0];
+      if (rank >= 0 && e.attrs.size() == static_cast<size_t>(1 + rank)) {
+        const Pending* p = prev_of(e.ins[0]);
+        if (p && p->op == kTranspose && p->ins.size() == 1 &&
+            p->attrs.size() == e.attrs.size() && p->attrs[0] == rank) {
+          bool ok = true;
+          std::vector<int64_t> comp(static_cast<size_t>(rank));
+          for (int64_t k = 0; k < rank; k++) {
+            const int64_t qk = e.attrs[static_cast<size_t>(1 + k)];
+            if (qk < 0 || qk >= rank) { ok = false; break; }
+            const int64_t pk = p->attrs[static_cast<size_t>(1 + qk)];
+            if (pk < 0 || pk >= rank) { ok = false; break; }
+            comp[static_cast<size_t>(k)] = pk;
+          }
+          if (ok) {
+            bool id = true;
+            for (int64_t k = 0; k < rank; k++)
+              id = id && comp[static_cast<size_t>(k)] == k;
+            if (id) {
+              remap[e.outs[0]] = p->ins[0];
+              bypassed = true;
+            } else {
+              e.ins[0] = p->ins[0];
+              for (int64_t k = 0; k < rank; k++)
+                e.attrs[static_cast<size_t>(1 + k)] =
+                    comp[static_cast<size_t>(k)];
+            }
+            folds_tr++;
+          }
+        }
+      }
+    } else if (e.op == kReshape && e.ins.size() == 1 && !e.attrs.empty()) {
+      const int64_t rank = e.attrs[0];
+      if (rank >= 0 && e.attrs.size() == static_cast<size_t>(1 + rank)) {
+        const Pending* p = prev_of(e.ins[0]);
+        if (p && p->op == kReshape && p->ins.size() == 1) {
+          e.ins[0] = p->ins[0];
+          folds_reshape++;
+        }
+        auto sh_it = slot_shape_.find(e.ins[0]);
+        if (sh_it != slot_shape_.end() &&
+            sh_it->second.size() == static_cast<size_t>(rank)) {
+          bool same = true;
+          for (int64_t k = 0; k < rank; k++)
+            same = same &&
+                   sh_it->second[static_cast<size_t>(k)] ==
+                       e.attrs[static_cast<size_t>(1 + k)];
+          if (same) {
+            remap[e.outs[0]] = e.ins[0];
+            bypassed = true;
+          }
+        }
+      }
+    } else if (e.op == kDotGeneral && e.ins.size() == 2 &&
+               e.attrs.size() >= 13) {
+      // Layout: [lrank, lperm..., rrank, rperm..., B, M, K, N, out_dt,
+      //          out_rank, out_shape..., kind, chunk, bside, bgroups, btail]
+      const int64_t lrank = e.attrs[0];
+      const size_t rrank_pos = static_cast<size_t>(1 + lrank);
+      if (lrank >= 0 && rrank_pos < e.attrs.size()) {
+        const int64_t rrank = e.attrs[rrank_pos];
+        const size_t tail_pos = rrank_pos + static_cast<size_t>(1 + rrank);
+        if (rrank >= 0 && tail_pos + 11 <= e.attrs.size()) {
+          const int64_t kind = e.attrs[e.attrs.size() - 5];
+          const int64_t bside = e.attrs[e.attrs.size() - 3];
+          if (kind == 0) {
+            auto absorb_side = [&](int side, size_t perm_off, int64_t rank) {
+              const Pending* p = prev_of(e.ins[side]);
+              if (!p || p->op != kTranspose || p->ins.size() != 1 ||
+                  p->attrs.size() != static_cast<size_t>(1 + rank) ||
+                  p->attrs[0] != rank)
+                return;
+              std::vector<int64_t> comp(static_cast<size_t>(rank));
+              for (int64_t k = 0; k < rank; k++) {
+                const int64_t qk = e.attrs[perm_off + static_cast<size_t>(k)];
+                if (qk < 0 || qk >= rank) return;
+                const int64_t pk = p->attrs[static_cast<size_t>(1 + qk)];
+                if (pk < 0 || pk >= rank) return;
+                comp[static_cast<size_t>(k)] = pk;
+              }
+              e.ins[side] = p->ins[0];
+              for (int64_t k = 0; k < rank; k++)
+                e.attrs[perm_off + static_cast<size_t>(k)] =
+                    comp[static_cast<size_t>(k)];
+              folds_dot_t++;
+            };
+            if (bside != 2) absorb_side(0, 1, lrank);
+            if (bside != 1) absorb_side(1, rrank_pos + 1, rrank);
+          }
+        }
+      }
+    } else if (e.op == kConvert && e.ins.size() == 1 && e.attrs.size() == 2 &&
+               e.attrs[1] == 0) {
+      const Pending* p = prev_of(e.ins[0]);
+      if (p && p->op == kConvert && p->ins.size() == 1 &&
+          p->attrs.size() == 2 && p->attrs[1] == 0) {
+        auto src_it = slot_dtype_.find(p->ins[0]);
+        auto mid_it = code_to_name->find(p->attrs[0]);
+        auto dst_it = code_to_name->find(e.attrs[0]);
+        if (src_it != slot_dtype_.end() && mid_it != code_to_name->end() &&
+            dst_it != code_to_name->end()) {
+          const std::string& s = src_it->second;
+          if ((s == "bf16" || s == "f16") && mid_it->second == "f32" &&
+              dst_it->second == s) {
+            remap[e.outs[0]] = p->ins[0];
+            bypassed = true;
+            folds_cvt++;
+          }
+        }
+      }
+    } else if (e.op == kBroadcastInDim && e.ins.size() == 1 &&
+               e.attrs.size() >= 3) {
+      const int64_t do_t2 = e.attrs[0];
+      const int64_t ir2 = e.attrs[1];
+      const size_t or2_pos = static_cast<size_t>(2 + ir2);
+      if (do_t2 == 0 && ir2 >= 0 && or2_pos < e.attrs.size()) {
+        const int64_t or2 = e.attrs[or2_pos];
+        if (or2 >= 0 &&
+            e.attrs.size() == or2_pos + 1 + static_cast<size_t>(2 * or2)) {
+          const Pending* p = prev_of(e.ins[0]);
+          if (p && p->op == kBroadcastInDim && p->ins.size() == 1 &&
+              p->attrs.size() >= 3) {
+            const int64_t do_t1 = p->attrs[0];
+            const int64_t ir1 = p->attrs[1];
+            const size_t or1_pos = static_cast<size_t>(2 + ir1);
+            if (do_t1 == 0 && ir1 >= 0 && or1_pos < p->attrs.size()) {
+              const int64_t or1 = p->attrs[or1_pos];
+              if (or1 == ir2 &&
+                  p->attrs.size() ==
+                      or1_pos + 1 + static_cast<size_t>(2 * or1)) {
+                const size_t int1_off = or1_pos + 1;
+                const size_t out1_off = int1_off + static_cast<size_t>(or1);
+                const size_t int2_off = or2_pos + 1;
+                const size_t out2_off = int2_off + static_cast<size_t>(or2);
+                std::vector<int64_t> new_int(static_cast<size_t>(or2), 1);
+                int64_t pos = 0;
+                bool ok = true;
+                for (int64_t k = 0; k < or2; k++) {
+                  const int64_t d2 = e.attrs[int2_off + static_cast<size_t>(k)];
+                  if (pos < or1 &&
+                      d2 == p->attrs[out1_off + static_cast<size_t>(pos)]) {
+                    new_int[static_cast<size_t>(k)] =
+                        p->attrs[int1_off + static_cast<size_t>(pos)];
+                    pos++;
+                  } else if (d2 == 1) {
+                    new_int[static_cast<size_t>(k)] = 1;
+                  } else {
+                    ok = false;
+                    break;
+                  }
+                }
+                if (ok && pos == or1) {
+                  std::vector<int64_t> na;
+                  na.reserve(or2_pos + 1 + static_cast<size_t>(2 * or2));
+                  na.push_back(0);
+                  na.push_back(ir1);
+                  for (int64_t k = 0; k < ir1; k++) na.push_back(k);
+                  na.push_back(or2);
+                  na.insert(na.end(), new_int.begin(), new_int.end());
+                  for (int64_t k = 0; k < or2; k++)
+                    na.push_back(e.attrs[out2_off + static_cast<size_t>(k)]);
+                  e.ins[0] = p->ins[0];
+                  e.attrs = std::move(na);
+                  folds_bcast++;
+                }
+              }
+            }
+          }
+        }
+      }
+    } else if (e.op == kSlice && e.ins.size() == 1 && !e.attrs.empty()) {
+      const int64_t rank = e.attrs[0];
+      if (rank >= 0 && e.attrs.size() == static_cast<size_t>(1 + 3 * rank)) {
+        const Pending* p = prev_of(e.ins[0]);
+        if (p && p->op == kSlice && p->ins.size() == 1 &&
+            p->attrs.size() == e.attrs.size() && p->attrs[0] == rank) {
+          bool ok = true;
+          for (int64_t k = 0; k < rank; k++) {
+            const int64_t st1 = p->attrs[static_cast<size_t>(1 + 2 * rank + k)];
+            const int64_t st2 = e.attrs[static_cast<size_t>(1 + 2 * rank + k)];
+            const int64_t lo1 = p->attrs[static_cast<size_t>(1 + k)];
+            const int64_t hi1 = p->attrs[static_cast<size_t>(1 + rank + k)];
+            const int64_t lo2 = e.attrs[static_cast<size_t>(1 + k)];
+            const int64_t hi2 = e.attrs[static_cast<size_t>(1 + rank + k)];
+            if (st1 != 1 || st2 != 1 || lo2 < 0 || hi2 < lo2 ||
+                lo1 + hi2 > hi1) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) {
+            for (int64_t k = 0; k < rank; k++) {
+              const int64_t lo1 = p->attrs[static_cast<size_t>(1 + k)];
+              e.attrs[static_cast<size_t>(1 + k)] += lo1;
+              e.attrs[static_cast<size_t>(1 + rank + k)] += lo1;
+            }
+            e.ins[0] = p->ins[0];
+            folds_slice++;
+          }
+        }
+      }
+    } else if (kDebug && e.op == kAdd && e.ins.size() == 2) {
+      auto is_float_dot = [&](int s) {
+        const Pending* p = prev_of(s);
+        if (!p || p->op != kDotGeneral || p->attrs.size() < 13) return false;
+        return p->attrs[p->attrs.size() - 5] == 0 &&
+               p->attrs[p->attrs.size() - 3] == 0;
+      };
+      const bool l_dot = is_float_dot(e.ins[0]);
+      const bool r_dot = is_float_dot(e.ins[1]);
+      if (l_dot != r_dot) {
+        const int other = l_dot ? e.ins[1] : e.ins[0];
+        const Pending* po = prev_of(other);
+        if (po && po->op == kBroadcastInDim) {
+          addmm_bcast++;
+        } else {
+          addmm_exact++;
+        }
+      }
+    }
+
+    if (bypassed) continue;
+    def[e.outs[0]] = static_cast<int>(kept.size());
+    kept.push_back(std::move(e));
+  }
+
+  entries_ = std::move(kept);
+  for (int& s : outputs) s = remap[s];
+  if (kDebug && (folds_tr || folds_reshape || folds_dot_t || folds_cvt ||
+                 folds_bcast || folds_slice || addmm_bcast || addmm_exact)) {
+    std::fprintf(stderr,
+                 "[metaljax-native] peephole: transpose=%lld reshape=%lld "
+                 "dot_t=%lld convert=%lld bcast=%lld slice=%lld "
+                 "addmm_candidates=(bcast=%lld exact=%lld)\n",
+                 static_cast<long long>(folds_tr),
+                 static_cast<long long>(folds_reshape),
+                 static_cast<long long>(folds_dot_t),
+                 static_cast<long long>(folds_cvt),
+                 static_cast<long long>(folds_bcast),
+                 static_cast<long long>(folds_slice),
+                 static_cast<long long>(addmm_bcast),
+                 static_cast<long long>(addmm_exact));
+  }
 }
 
 // P30: evaluate the argument-independent subgraphs of a region frame once and
@@ -9934,7 +10262,7 @@ void Lowering::FoldConstants(std::vector<int>& outputs) {
 // P30: drop pure entries nothing reads -- what CSE and folding leave behind
 // (a merged table's splat feeders), and any dead code jax shipped.
 void Lowering::DcePass(const std::vector<int>& outputs) {
-  if ((!kCsePass && !kFoldPass) || entries_.empty()) return;
+  if ((!kCsePass && !kFoldPass && !kPeepholePass) || entries_.empty()) return;
   absl::flat_hash_set<int> live(outputs.begin(), outputs.end());
   std::vector<char> keep(entries_.size(), 0);
   int64_t dropped = 0;
@@ -9983,6 +10311,8 @@ absl::StatusOr<Lowering::Built> Lowering::Finish(
   std::vector<int> outs = outputs;
   CsePass(outs);
   FoldConstants(outs);
+  PeepholePass(outs);
+  CsePass(outs);
   DcePass(outs);
 
   // T2: the traced op count of what SURVIVED the passes -- one per entry,

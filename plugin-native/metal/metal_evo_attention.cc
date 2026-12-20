@@ -317,15 +317,19 @@ bool Clip(MlirOp* call, bool derivatives) {
 mlir::Value BiasBase(mlir::Value v, std::vector<MlirOp*>& ops,
                      const std::vector<int64_t>& shape) {
   MlirOp* o = Owner(v);
-  if (Name(o) != "stablehlo.broadcast_in_dim" ||
-      Attr(o, "broadcast_dimensions") != std::vector<int64_t>{0, 1, 2, 3})
-    return {};
-  auto in = o->getOperand(0);
-  auto s = Shape(in);
-  if (s.size() != 4 || !BF(in)) return {};
-  for (size_t i = 0; i < 4; ++i)
-    if (s[i] != 1 && s[i] != shape[i]) return {};
-  return in;
+  if (Name(o) == "stablehlo.broadcast_in_dim") {
+    if (Attr(o, "broadcast_dimensions") != std::vector<int64_t>{0, 1, 2, 3})
+      return {};
+    auto in = o->getOperand(0);
+    auto s = Shape(in);
+    if (s.size() != 4 || !BF(in)) return {};
+    for (size_t i = 0; i < 4; ++i)
+      if (s[i] != 1 && s[i] != shape[i]) return {};
+    return in;
+  }
+  auto s = Shape(v);
+  if (s.size() == 4 && BF(v) && s == shape) return v;
+  return {};
 }
 bool ClipVjp(MlirOp* call, mlir::Value low, mlir::Value high, mlir::Value dx) {
   if (Name(call) != "func.call" || call->getNumOperands() != 3 ||
@@ -365,12 +369,31 @@ void ExtendLogits(RewritePlan* plan) {
     auto raw = clip->getOperand(0);
     auto* add2 = Owner(raw);
     if (Name(add2) != "stablehlo.add") continue;
-    auto* add1 = Owner(add2->getOperand(0));
-    if (Name(add1) != "stablehlo.add") continue;
-    auto qk = add1->getOperand(0);
-    if (Name(Owner(qk)) != "stablehlo.dot_general" || !Geometry(qk)) continue;
-    auto mask = BiasBase(add1->getOperand(1), extra, Shape(qk)),
-         bias = BiasBase(add2->getOperand(1), extra, Shape(qk));
+    MlirOp* add1 = nullptr;
+    mlir::Value bias_op;
+    if (Name(Owner(add2->getOperand(0))) == "stablehlo.add") {
+      add1 = Owner(add2->getOperand(0));
+      bias_op = add2->getOperand(1);
+    } else if (Name(Owner(add2->getOperand(1))) == "stablehlo.add") {
+      add1 = Owner(add2->getOperand(1));
+      bias_op = add2->getOperand(0);
+    } else {
+      continue;
+    }
+    mlir::Value qk, mask_op;
+    if (Name(Owner(add1->getOperand(0))) == "stablehlo.dot_general" &&
+        Geometry(add1->getOperand(0))) {
+      qk = add1->getOperand(0);
+      mask_op = add1->getOperand(1);
+    } else if (Name(Owner(add1->getOperand(1))) == "stablehlo.dot_general" &&
+               Geometry(add1->getOperand(1))) {
+      qk = add1->getOperand(1);
+      mask_op = add1->getOperand(0);
+    } else {
+      continue;
+    }
+    auto mask = BiasBase(mask_op, extra, Shape(qk)),
+         bias = BiasBase(bias_op, extra, Shape(qk));
     if (!mask || !bias) continue;
     extra.push_back(add1);
     extra.push_back(add2);

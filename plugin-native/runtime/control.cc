@@ -55,6 +55,48 @@ int64_t LoopSpecializeMax() {
   return n;
 }
 
+// K3: P49 position specialization for single-step (K=1) loops that fall into
+// run_single_bounded (e.g., 48-block AF2 Evoformer fwd/bwd where chunkable=0).
+// Opt-in via METALJAX_SINGLE_SPECIALIZE=1 so cold-compile cost can be A/B'd.
+bool SingleSpecializeEnabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("METALJAX_SINGLE_SPECIALIZE");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+  }();
+  return on;
+}
+
+int64_t SingleSpecializeMax() {
+  static const int64_t n = [] {
+    const char* v = std::getenv("METALJAX_SINGLE_SPECIALIZE_MAX");
+    if (v == nullptr) return int64_t{64};
+    const int64_t parsed = std::strtoll(v, nullptr, 10);
+    return parsed < 0 ? int64_t{0} : parsed;
+  }();
+  return n;
+}
+
+// K3: headroom-aware async loop window (allows keep > 1 in run_single_bounded
+// when governor_fits() reports physical memory headroom, smoothly degrading
+// back to keep=1 under pressure).  Opt-in via METALJAX_ASYNC_LOOP_WINDOW=1.
+bool AsyncLoopWindowEnabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("METALJAX_ASYNC_LOOP_WINDOW");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+  }();
+  return on;
+}
+
+int64_t AsyncLoopKeepMax() {
+  static const int64_t n = [] {
+    const char* v = std::getenv("METALJAX_ASYNC_LOOP_KEEP");
+    if (v == nullptr) return int64_t{2};
+    const int64_t parsed = std::strtoll(v, nullptr, 10);
+    return std::max<int64_t>(1, std::min<int64_t>(4, parsed));
+  }();
+  return n;
+}
+
 namespace {
 
 // The allocation failures MLX's Metal allocator raises from inside an eval
@@ -711,13 +753,82 @@ class BodyRunner {
 // The tail -- iterations after the last submission -- stays lazy, as it
 // always did.
 std::vector<mx::array> run_single_bounded(Program* body, BodyRunner& runner,
+                                          const std::vector<mx::array>& caps,
                                           std::vector<mx::array> vals,
                                           int64_t trip, int64_t period,
                                           int64_t hard_every, int64_t cost,
-                                          int64_t budget, int64_t body_bytes) {
+                                          int64_t budget, int64_t body_bytes,
+                                          int64_t start, int counter_slot,
+                                          mx::Dtype counter_dtype) {
   LoopWindow window;
+  const bool async_win = AsyncLoopWindowEnabled();
+  const int64_t async_keep_cap = AsyncLoopKeepMax();
+
+  // Optional K=1 P49 loop-position specialization (METALJAX_SINGLE_SPECIALIZE=1):
+  // folds counter-derived dynamic_slice / dynamic_update_slice starts into
+  // static views / static slice_updates on each loop iteration i = 1..trip.
+  bool spec_on = SingleSpecializeEnabled() && body->spec_state() != 2 &&
+                 runner.compiled() && counter_slot >= 0 &&
+                 trip <= SingleSpecializeMax();
+  if (spec_on) {
+    std::string why;
+    const LoopSpec* probe =
+        body->loop_spec(counter_slot, counter_dtype, start);
+    if (probe == nullptr) {
+      why = "no start table";
+    } else if (probe->folded() < kSpecMinFolds) {
+      why = "only " + std::to_string(probe->folded()) + " of " +
+            std::to_string(probe->ntotal) + " dynamic slice/update start(s) fold";
+    } else if (body->spec_state() == 0) {
+      body->set_spec_state(1);
+      debug_print(
+          "single specialize: trip=" + std::to_string(trip) +
+          " static starts=" + std::to_string(probe->folded()) + "/" +
+          std::to_string(probe->ntotal) + " (" +
+          std::to_string(probe->nslice) + " slice, " +
+          std::to_string(probe->nupdate) + " update)");
+    }
+    if (!why.empty()) {
+      body->set_spec_state(2);
+      g_stats.spec_declines++;
+      debug_print("single specialize: declined (" + why + ")");
+      spec_on = false;
+    }
+  }
+  auto run_iter = [&](int64_t iter_idx,
+                      const std::vector<mx::array>& v) -> std::vector<mx::array> {
+    if (spec_on && body->may_compile(1)) {
+      const int64_t pos = start + (iter_idx - 1);
+      const LoopSpec* spec = body->loop_spec(counter_slot, counter_dtype, pos);
+      if (spec != nullptr && spec->folded() > 0) {
+        bool failed = false;
+        std::string what;
+        try {
+          std::vector<mx::array> flat(v);
+          flat.insert(flat.end(), caps.begin(), caps.end());
+          std::vector<mx::array> out = body->compiled_spec(1, pos, {spec})(flat);
+          body->prove_spec(1, pos, out);
+          g_stats.compiled_calls++;
+          g_stats.spec_calls++;
+          return out;
+        } catch (const std::exception& ex) {
+          if (is_oom(ex)) throw;
+          failed = true;
+          what = ex.what();
+        }
+        if (failed) {
+          debug_print(std::string("single specialize: variant failed (") +
+                      what + "); falling back to generic body");
+          body->drop_spec();
+          spec_on = false;
+        }
+      }
+    }
+    return runner.run_one(v);
+  };
+
   // (1)
-  vals = runner.run_one(vals);
+  vals = run_iter(1, vals);
   loop_eval(vals);
   if (period == 1) loop_account(cost);
 
@@ -734,6 +845,17 @@ std::vector<mx::array> run_single_bounded(Program* body, BodyRunner& runner,
       group = std::max<int64_t>(1, std::min<int64_t>(period, budget / (3 * u)));
       keep = window_keep(budget, group * u,
                          std::max<int64_t>(1, hard_every / group));
+      if (async_win && async_keep_cap > keep) {
+        const int64_t hi =
+            std::min<int64_t>(async_keep_cap,
+                              std::max<int64_t>(1, hard_every / group));
+        for (int64_t cand = hi; cand > keep; cand--) {
+          if (governor_fits((cand + 1) * group * u)) {
+            keep = cand;
+            break;
+          }
+        }
+      }
     } else {
       // Every submission blocks until it completes, so one is in flight at a
       // time and it alone must fit.
@@ -759,7 +881,7 @@ std::vector<mx::array> run_single_bounded(Program* body, BodyRunner& runner,
       (void)DispatchSnapshotSettled();
       before = active_bytes();
     }
-    vals = runner.run_one(vals);
+    vals = run_iter(i, vals);
     pending++;
     if (probe || pending >= group) {
       const bool async = submits_async(vals);
@@ -790,8 +912,11 @@ std::vector<mx::array> run_single_bounded(Program* body, BodyRunner& runner,
         }
         plan(async_mode);
       }
+      int64_t eff_keep = keep;
+      if (async_win && eff_keep > 1 && !governor_fits(group * std::max<int64_t>(unit, 1)))
+        eff_keep = 1;
       window.submitted(vals, async);
-      window.keep_at_most(keep);   // (3)
+      window.keep_at_most(eff_keep);   // (3)
     }
     if (i % period == 0) loop_account(period * cost);
   }
@@ -801,6 +926,7 @@ std::vector<mx::array> run_single_bounded(Program* body, BodyRunner& runner,
                 mb_str(body_bytes) + "MB/iter " + how + "=" + mb_str(unit) +
                 "MB/iter budget=" + mb_str(budget) + "MB group=" +
                 std::to_string(group) + " keep=" + std::to_string(keep) +
+                (async_win ? " async_win=1" : "") +
                 " submits=" + std::to_string(submits) +
                 " waits=" + std::to_string(window.waits()) +
                 " max_active=" + mb_str(max_active) + "MB");
@@ -1122,8 +1248,10 @@ void Program::run_while(const Entry& e,
         g_cfg.flush_sync_every == 1 && body_bytes >= g_cfg.eager_flush_bytes;
     if (budget > 0 && body_bytes > 0 && trip >= 2 && !self_settling &&
         std::min(trip, hard_every) * body_bytes > budget) {
-      vals = run_single_bounded(body, runner, std::move(vals), trip, period,
-                                hard_every, cost, budget, body_bytes);
+      vals = run_single_bounded(body, runner, body_caps, std::move(vals), trip,
+                                period, hard_every, cost, budget, body_bytes,
+                                start, static_cast<int>(k),
+                                ins[static_cast<size_t>(k)].dtype());
       write_results(e, env, vals);
       return;
     }

@@ -109,6 +109,7 @@ struct MslFlags {
   bool no_nested = false;
   bool no_redreg = false;
   bool no_dsize = false;
+  bool allow_barrier = true;
 };
 
 bool EnvFlag(const char* name, bool dflt) {
@@ -162,6 +163,7 @@ const MslFlags& Flags() {
     out->no_nested = EnvSet("MJDBG_NONESTED");
     out->no_redreg = EnvSet("MJDBG_NOREDREG");
     out->no_dsize = EnvSet("MJDBG_NODSIZE");
+    out->allow_barrier = EnvFlag("METALJAX_MSL_ALLOW_BARRIER", true);
     return out;
   }();
   return *f;
@@ -1046,6 +1048,12 @@ std::vector<Sym*> MslAnalyzer::EvalOp(mlir::Operation* o, Env& env) {
   const std::string name(o->getName().getStringRef());
   std::vector<Sym*> ins;
   for (mlir::Value v : o->getOperands()) ins.push_back(Lookup(env, v));
+
+  if (name == "stablehlo.optimization_barrier" && Flags().allow_barrier) {
+    if (ins.size() != o->getNumResults())
+      MslDecline("optimization_barrier arity mismatch");
+    return ins;
+  }
 
   if (name == "stablehlo.constant") {
     auto t = mlir::cast<mlir::RankedTensorType>(o->getResult(0).getType());
