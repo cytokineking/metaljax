@@ -70,6 +70,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -421,6 +422,8 @@ extern std::function<void()> g_gc_hook;
 void gc_collect();                              // host.cc: runs the hook
 void trim_cache(int64_t bytes);   // bound MLX's pool without dumping it
 int64_t phys_footprint();         // this process's footprint, or -1
+int64_t ri_phys_footprint_now();   // proc_pid_rusage ri_phys_footprint, or -1
+int64_t ri_lifetime_max_phys_footprint();  // peak ri_phys_footprint, or -1
 
 // Everything a flush point knows about the PROGRAM it is inside -- the two
 // counters `flush_bound`'s rules are written over, kept per program (not per
@@ -1002,6 +1005,99 @@ class Program {
   // is really running, and a chain whose intermediates are not dropped
   // shows up here as a count that grows with the chain.
   int max_live() const;
+
+  // Static liveness-pruned memory analysis over the lowered tape (used by
+  // MetalExecutable::GetCompiledMemoryStats so JAX's memory_analysis() works
+  // natively on Metal).  Non-unrolled across kWhile bodies: one iteration's
+  // peak temporary bytes is added to the outer live set, avoiding BlockBytes'
+  // 48x-unrolled overestimate while counting constant payloads once as
+  // indefinite allocations (data_size * itemsize, so broadcast splats are not
+  // inflated).
+  struct TapeMemoryStats {
+    int64_t peak_temp_bytes = 0;
+    int64_t total_alloc_bytes = 0;
+    int64_t constant_bytes = 0;
+    int64_t indefinite_allocations = 0;
+  };
+  TapeMemoryStats memory_stats() const {
+    auto sat_add = [](int64_t a, int64_t b) -> int64_t {
+      if (a <= 0) return b > 0 ? b : 0;
+      if (b <= 0) return a;
+      constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+      return a > kMax - b ? kMax : a + b;
+    };
+    auto is_view_op = [](int op) {
+      return op == kReshape || op == kTranspose || op == kSlice ||
+             op == kBroadcastInDim || op == kBitcastConvert ||
+             op == kDepends || op == kToken;
+    };
+    TapeMemoryStats st;
+    std::vector<int64_t> slot_bytes(static_cast<size_t>(nslots_), 0);
+    int64_t live = 0;
+    for (const Entry& e : ops_) {
+      if (e.op == kConstant && e.payload.has_value()) {
+        const int64_t cb =
+            static_cast<int64_t>(e.payload->data_size()) *
+            static_cast<int64_t>(e.payload->itemsize());
+        if (cb > 0) {
+          st.constant_bytes = sat_add(st.constant_bytes, cb);
+          st.indefinite_allocations++;
+        }
+        // Constants are persistent (indefinite), not transient temporaries.
+        continue;
+      }
+      if (!e.regions.empty()) {
+        int64_t inner_peak = 0;
+        int64_t inner_total = 0;
+        for (const auto& r : e.regions) {
+          if (!r) continue;
+          const TapeMemoryStats rs = r->memory_stats();
+          inner_peak = std::max(inner_peak, rs.peak_temp_bytes);
+          inner_total = std::max(inner_total, rs.total_alloc_bytes);
+          st.constant_bytes = sat_add(st.constant_bytes, rs.constant_bytes);
+          st.indefinite_allocations =
+              sat_add(st.indefinite_allocations, rs.indefinite_allocations);
+        }
+        st.peak_temp_bytes = std::max(st.peak_temp_bytes,
+                                      sat_add(live, inner_peak));
+        int64_t mult = 1;
+        if (e.op == kWhile && e.attrs.size() > 13 && e.attrs[3] != 0 &&
+            e.attrs[5] == 0 && e.attrs[13] > 0) {
+          mult = e.attrs[13];
+        }
+        // Saturated multiply for total allocations across static trip counts.
+        constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+        const int64_t iter_alloc =
+            (inner_total > 0 && mult > kMax / inner_total)
+                ? kMax
+                : inner_total * mult;
+        st.total_alloc_bytes = sat_add(st.total_alloc_bytes, iter_alloc);
+      }
+      // Track non-view result bytes using drop lists for live-set pruning.
+      if (!is_view_op(e.op) && !e.outs.empty() && e.bytes > 0) {
+        const int64_t nout = static_cast<int64_t>(e.outs.size());
+        const int64_t per_out = (e.bytes + nout - 1) / nout;
+        for (int s : e.outs) {
+          if (s >= 0 && s < nslots_ && slot_bytes[static_cast<size_t>(s)] == 0) {
+            slot_bytes[static_cast<size_t>(s)] = per_out;
+            live = sat_add(live, per_out);
+          }
+        }
+        st.total_alloc_bytes = sat_add(st.total_alloc_bytes, e.bytes);
+        st.peak_temp_bytes = std::max(st.peak_temp_bytes, live);
+      }
+      for (int s : e.drops) {
+        if (s >= 0 && s < nslots_) {
+          const int64_t b = slot_bytes[static_cast<size_t>(s)];
+          if (b > 0) {
+            live = std::max<int64_t>(0, live - b);
+            slot_bytes[static_cast<size_t>(s)] = 0;
+          }
+        }
+      }
+    }
+    return st;
+  }
 
  private:
   void check_slot(int s) const;

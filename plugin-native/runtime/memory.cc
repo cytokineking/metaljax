@@ -102,6 +102,22 @@ int64_t sysctl_i64(const char* name, int64_t fallback) {
 
 }  // namespace
 
+int64_t ri_phys_footprint_now() {
+  rusage_info_v4 info{};
+  if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4,
+                      reinterpret_cast<rusage_info_t*>(&info)) != 0)
+    return -1;
+  return static_cast<int64_t>(info.ri_phys_footprint);
+}
+
+int64_t ri_lifetime_max_phys_footprint() {
+  rusage_info_v4 info{};
+  if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4,
+                      reinterpret_cast<rusage_info_t*>(&info)) != 0)
+    return -1;
+  return static_cast<int64_t>(info.ri_lifetime_max_phys_footprint);
+}
+
 // hw.memsize: the denominator of every default below.
 int64_t machine_memory() {
   static const int64_t kMem = sysctl_i64("hw.memsize", 0);

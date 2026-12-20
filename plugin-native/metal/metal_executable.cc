@@ -386,7 +386,8 @@ MetalLoadedExecutable::RunOnce(
   // the snapshot is a handful of atomic loads, and nothing reads it
   // otherwise).
   const mx::metal::DispatchStats dispatch_before =
-      kDebug ? mx::metal::dispatch_stats() : mx::metal::DispatchStats{};
+      (kDebug || kTiming) ? mx::metal::dispatch_stats()
+                          : mx::metal::DispatchStats{};
   try {
     const std::vector<mx::array> kept =
         kVerifyCompile ? inputs : std::vector<mx::array>{};
@@ -546,18 +547,34 @@ MetalLoadedExecutable::RunOnce(
   }
   if (kTiming) {
     const int64_t t_end = timing_now_ns();
+    const mx::metal::DispatchStats d_after = DispatchSnapshotSettled();
+    const unsigned long long disp =
+        d_after.dispatches - dispatch_before.dispatches;
+    const unsigned long long cbufs =
+        d_after.command_buffers - dispatch_before.command_buffers;
+    const double busy_ms =
+        static_cast<double>(d_after.gpu_span_ns - dispatch_before.gpu_span_ns) *
+        1e-6;
+    const double wall_ms =
+        static_cast<double>(d_after.now_ns - dispatch_before.now_ns) * 1e-6;
+    const double idle_ms = std::max(wall_ms - busy_ms, 0.0);
+    const int64_t foot_b = ri_phys_footprint_now();
+    const int64_t foot_peak_b = ri_lifetime_max_phys_footprint();
     std::fprintf(
         stderr,
         "[metaljax-timing] %s: lock=%lld args=%lld tape=%lld run=%lld "
         "(flushwait=%lld loopwait=%lld) eval=%lld contig=%lld wrap=%lld "
-        "total=%lld us nargs=%zu\n",
+        "total=%lld us nargs=%zu disp=%llu cbufs=%llu gpu_busy_ms=%.2f "
+        "gpu_idle_ms=%.2f foot_mb=%lld peak_foot_mb=%lld\n",
         name_.c_str(), (t_lock - t_entry) / 1000, (t_args - t_lock) / 1000,
         (t_tape - t_args) / 1000, (t_run - t_tape) / 1000,
         (g_stats.flush_eval_ns - before.flush_eval_ns) / 1000,
         (g_stats.loop_eval_ns - before.loop_eval_ns) / 1000,
         (t_eval - t_run) / 1000, (t_contig - t_eval) / 1000,
         (t_end - t_contig) / 1000, (t_end - t_entry) / 1000,
-        argument_handles.size());
+        argument_handles.size(), disp, cbufs, busy_ms, idle_ms,
+        foot_b >= 0 ? (foot_b >> 20) : -1,
+        foot_peak_b >= 0 ? (foot_peak_b >> 20) : -1);
     std::fflush(stderr);
   }
   return buffers;
@@ -642,6 +659,65 @@ MetalExecutable::GetOutputDimensions() const {
   return std::vector<std::vector<xla::DimensionVector>>{std::move(dims)};
 }
 
+absl::StatusOr<xla::CompiledMemoryStats>
+MetalExecutable::GetCompiledMemoryStats() const {
+  xla::CompiledMemoryStats stats;
+  stats.generated_code_size_in_bytes =
+      static_cast<int64_t>(lowered_->stablehlo.size());
+  for (const ValueSpec& spec : lowered_->parameters) {
+    const int64_t b =
+        spec.element_count() * static_cast<int64_t>(spec.dtype.size());
+    if (spec.host_memory) {
+      stats.host_argument_size_in_bytes += b;
+    } else {
+      stats.argument_size_in_bytes += b;
+    }
+  }
+  for (const ValueSpec& spec : lowered_->results) {
+    const int64_t b =
+        spec.element_count() * static_cast<int64_t>(spec.dtype.size());
+    if (spec.host_memory) {
+      stats.host_output_size_in_bytes += b;
+    } else {
+      stats.output_size_in_bytes += b;
+    }
+  }
+  for (const auto& ex : lowered_->donated_output_aliases) {
+    if (ex.first >= 0 &&
+        static_cast<size_t>(ex.first) < lowered_->results.size()) {
+      const ValueSpec& spec = lowered_->results[static_cast<size_t>(ex.first)];
+      const int64_t b =
+          spec.element_count() * static_cast<int64_t>(spec.dtype.size());
+      if (spec.host_memory) {
+        stats.host_alias_size_in_bytes += b;
+      } else {
+        stats.alias_size_in_bytes += b;
+      }
+    }
+  }
+  if (lowered_->program != nullptr) {
+    const Program::TapeMemoryStats ts = lowered_->program->memory_stats();
+    stats.temp_size_in_bytes = ts.peak_temp_bytes;
+    stats.total_allocation_bytes =
+        ts.total_alloc_bytes + ts.constant_bytes;
+    stats.indefinite_allocations = ts.indefinite_allocations;
+    const int64_t io_live =
+        std::max<int64_t>(0, stats.argument_size_in_bytes +
+                                 stats.output_size_in_bytes -
+                                 stats.alias_size_in_bytes);
+    stats.peak_memory_in_bytes =
+        io_live + ts.constant_bytes + ts.peak_temp_bytes;
+  } else {
+    stats.peak_memory_in_bytes =
+        std::max<int64_t>(0, stats.argument_size_in_bytes +
+                                 stats.output_size_in_bytes -
+                                 stats.alias_size_in_bytes);
+  }
+  stats.total_size_in_bytes = stats.peak_memory_in_bytes;
+  stats.peak_unpadded_heap_bytes = stats.peak_memory_in_bytes;
+  return stats;
+}
+
 absl::StatusOr<absl::flat_hash_map<std::string, xla::PjRtValueType>>
 MetalExecutable::GetCostAnalysis() const {
   auto bytes = [](const std::vector<ValueSpec>& specs) {
@@ -651,16 +727,35 @@ MetalExecutable::GetCostAnalysis() const {
                static_cast<int64_t>(spec.dtype.size());
     return total;
   };
+  const int64_t arg_bytes = bytes(lowered_->parameters);
+  const int64_t res_bytes = bytes(lowered_->results);
+  const Program::TapeMemoryStats ts =
+      lowered_->program != nullptr ? lowered_->program->memory_stats()
+                                   : Program::TapeMemoryStats{};
+  const int64_t peak_bytes = arg_bytes + res_bytes + ts.constant_bytes +
+                             ts.peak_temp_bytes;
+  const int64_t foot_b = ri_phys_footprint_now();
+  const int64_t peak_foot_b = ri_lifetime_max_phys_footprint();
   // FLOAT, every one of them: the C API carries a cost property as a float and
   // `PJRT_Executable_GetCostAnalysis` CHECKs the variant's alternative, so an
   // int64 here aborts the process inside jaxlib rather than raising.
   return absl::flat_hash_map<std::string, xla::PjRtValueType>{
       {"metaljax_tape_entries", static_cast<float>(lowered_->num_entries)},
-      {"metaljax_argument_bytes",
-       static_cast<float>(bytes(lowered_->parameters))},
-      {"metaljax_result_bytes", static_cast<float>(bytes(lowered_->results))},
+      {"metaljax_argument_bytes", static_cast<float>(arg_bytes)},
+      {"metaljax_result_bytes", static_cast<float>(res_bytes)},
+      {"metaljax_temp_bytes", static_cast<float>(ts.peak_temp_bytes)},
+      {"metaljax_constant_bytes", static_cast<float>(ts.constant_bytes)},
+      {"metaljax_peak_memory_bytes", static_cast<float>(peak_bytes)},
+      {"metaljax_total_alloc_bytes",
+       static_cast<float>(ts.total_alloc_bytes + ts.constant_bytes)},
+      {"metaljax_indefinite_allocs",
+       static_cast<float>(ts.indefinite_allocations)},
       {"metaljax_output_copies", static_cast<float>(lowered_->num_copies)},
       {"metaljax_compiled", lowered_->compiled ? 1.0f : 0.0f},
+      {"metaljax_ri_phys_footprint_bytes",
+       static_cast<float>(foot_b >= 0 ? foot_b : 0)},
+      {"metaljax_ri_lifetime_max_phys_footprint_bytes",
+       static_cast<float>(peak_foot_b >= 0 ? peak_foot_b : 0)},
   };
 }
 

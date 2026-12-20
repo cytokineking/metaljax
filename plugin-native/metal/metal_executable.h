@@ -100,6 +100,10 @@ class MetalExecutable final : public xla::PjRtExecutable {
     return options_;
   }
 
+  // Liveness-pruned tape memory estimate for executable.memory_analysis().
+  absl::StatusOr<xla::CompiledMemoryStats> GetCompiledMemoryStats()
+      const override;
+
   // What this executable knows about its own cost.  Deliberately NOT XLA's
   // property names: there is no cost model here and no flop count to give, so
   // the answer is the tape's own facts (jax documents the structure as
