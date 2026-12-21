@@ -7430,11 +7430,7 @@ absl::Status Lowering::LowerCustomCall(mlir::Operation* op) {
       target == "metaljax_fused_gate_drop_res_add_fwd" ||
       target == "metaljax_fused_gate_drop_res_add_bwd" ||
       target == "metaljax_fused_res_ln_fwd" ||
-      target == "metaljax_fused_res_ln_bwd" ||
-      target == "metaljax_fused_drop_res_add_ln_fwd" ||
-      target == "metaljax_fused_drop_res_add_ln_bwd" ||
-      target == "metaljax_fused_gate_drop_res_add_ln_fwd" ||
-      target == "metaljax_fused_gate_drop_res_add_ln_bwd") {
+      target == "metaljax_fused_res_ln_bwd") {
     struct EvoPostAttrs {
       float drop_rate = 0.0f;
       int64_t bcast_mode = 0;
@@ -7665,91 +7661,6 @@ absl::Status Lowering::LowerCustomCall(mlir::Operation* op) {
       RETURN_IF_ERROR(check_same_act(op->getResult(0), ref, "d_in"));
       attrs = {fbits(ea.eps)};
       opname = "metaljax.fused_res_ln_bwd";
-    } else if (target == "metaljax_fused_drop_res_add_ln_fwd") {
-      if (n_in != 8 || op->getNumResults() != 2)
-        return Decline(absl::StrCat("custom call ", target, " arity mismatch"));
-      if (ea.bcast_mode < 0 || ea.bcast_mode > 2)
-        return Decline(absl::StrCat("custom call ", target, " invalid attrs"));
-      ASSIGN_OR_RETURN(auto ref, check_act(op->getOperand(0), "residual"));
-      if (ea.bcast_mode != 0 && ref.getRank() < 3)
-        return Decline(absl::StrCat("custom call ", target, " bcast_mode 1/2 needs rank >= 3"));
-      const int64_t C = ref.getDimSize(ref.getRank() - 1);
-      RETURN_IF_ERROR(check_same_act(op->getOperand(1), ref, "x"));
-      RETURN_IF_ERROR(check_param(op->getOperand(2), C, ea.has_bias != 0, "bias"));
-      RETURN_IF_ERROR(check_param(op->getOperand(3), C, true, "gamma"));
-      RETURN_IF_ERROR(check_param(op->getOperand(4), C, true, "beta"));
-      RETURN_IF_ERROR(check_key(op->getOperand(5), leading_b(ref)));
-      RETURN_IF_ERROR(check_scalar_f32(op->getOperand(6), "drop_rate"));
-      RETURN_IF_ERROR(check_scalar_f32(op->getOperand(7), "eps"));
-      RETURN_IF_ERROR(check_same_act(op->getResult(0), ref, "res_out"));
-      RETURN_IF_ERROR(check_same_act(op->getResult(1), ref, "ln_out"));
-      attrs = {ea.bcast_mode, ea.has_bias ? 1 : 0};
-      opname = "metaljax.fused_drop_res_add_ln_fwd";
-    } else if (target == "metaljax_fused_drop_res_add_ln_bwd") {
-      if (n_in != 7 || op->getNumResults() != 2)
-        return Decline(absl::StrCat("custom call ", target, " arity mismatch"));
-      if (ea.bcast_mode < 0 || ea.bcast_mode > 2)
-        return Decline(absl::StrCat("custom call ", target, " invalid attrs"));
-      ASSIGN_OR_RETURN(auto ref, check_act(op->getOperand(0), "d_res_out"));
-      if (ea.bcast_mode != 0 && ref.getRank() < 3)
-        return Decline(absl::StrCat("custom call ", target, " bcast_mode 1/2 needs rank >= 3"));
-      const int64_t C = ref.getDimSize(ref.getRank() - 1);
-      RETURN_IF_ERROR(check_same_act(op->getOperand(1), ref, "d_ln_out"));
-      RETURN_IF_ERROR(check_same_act(op->getOperand(2), ref, "res_out"));
-      RETURN_IF_ERROR(check_param(op->getOperand(3), C, true, "gamma"));
-      RETURN_IF_ERROR(check_key(op->getOperand(4), leading_b(ref)));
-      RETURN_IF_ERROR(check_scalar_f32(op->getOperand(5), "drop_rate"));
-      RETURN_IF_ERROR(check_scalar_f32(op->getOperand(6), "eps"));
-      RETURN_IF_ERROR(check_same_act(op->getResult(0), ref, "d_residual"));
-      RETURN_IF_ERROR(check_same_act(op->getResult(1), ref, "dx"));
-      attrs = {ea.bcast_mode, ea.has_bias ? 1 : 0};
-      opname = "metaljax.fused_drop_res_add_ln_bwd";
-    } else if (target == "metaljax_fused_gate_drop_res_add_ln_fwd") {
-      if (n_in != 10 || op->getNumResults() != 2)
-        return Decline(absl::StrCat("custom call ", target, " arity mismatch"));
-      if (ea.bcast_mode < 0 || ea.bcast_mode > 2)
-        return Decline(absl::StrCat("custom call ", target, " invalid attrs"));
-      ASSIGN_OR_RETURN(auto ref, check_act(op->getOperand(0), "residual"));
-      if (ea.bcast_mode != 0 && ref.getRank() < 3)
-        return Decline(absl::StrCat("custom call ", target, " bcast_mode 1/2 needs rank >= 3"));
-      const int64_t C = ref.getDimSize(ref.getRank() - 1);
-      RETURN_IF_ERROR(check_same_act(op->getOperand(1), ref, "x"));
-      RETURN_IF_ERROR(check_param(op->getOperand(2), C, ea.has_bias != 0, "bias"));
-      RETURN_IF_ERROR(check_same_act(op->getOperand(3), ref, "gate"));
-      RETURN_IF_ERROR(check_param(op->getOperand(4), C, ea.has_gate_bias != 0, "gate_bias"));
-      RETURN_IF_ERROR(check_param(op->getOperand(5), C, true, "gamma"));
-      RETURN_IF_ERROR(check_param(op->getOperand(6), C, true, "beta"));
-      RETURN_IF_ERROR(check_key(op->getOperand(7), leading_b(ref)));
-      RETURN_IF_ERROR(check_scalar_f32(op->getOperand(8), "drop_rate"));
-      RETURN_IF_ERROR(check_scalar_f32(op->getOperand(9), "eps"));
-      RETURN_IF_ERROR(check_same_act(op->getResult(0), ref, "res_out"));
-      RETURN_IF_ERROR(check_same_act(op->getResult(1), ref, "ln_out"));
-      attrs = {ea.bcast_mode, ea.has_bias ? 1 : 0, ea.has_gate_bias ? 1 : 0};
-      opname = "metaljax.fused_gate_drop_res_add_ln_fwd";
-    } else if (target == "metaljax_fused_gate_drop_res_add_ln_bwd") {
-      if (n_in != 11 || op->getNumResults() != 3)
-        return Decline(absl::StrCat("custom call ", target, " arity mismatch"));
-      if (ea.bcast_mode < 0 || ea.bcast_mode > 2)
-        return Decline(absl::StrCat("custom call ", target, " invalid attrs"));
-      ASSIGN_OR_RETURN(auto ref, check_act(op->getOperand(0), "d_res_out"));
-      if (ea.bcast_mode != 0 && ref.getRank() < 3)
-        return Decline(absl::StrCat("custom call ", target, " bcast_mode 1/2 needs rank >= 3"));
-      const int64_t C = ref.getDimSize(ref.getRank() - 1);
-      RETURN_IF_ERROR(check_same_act(op->getOperand(1), ref, "d_ln_out"));
-      RETURN_IF_ERROR(check_same_act(op->getOperand(2), ref, "res_out"));
-      RETURN_IF_ERROR(check_same_act(op->getOperand(3), ref, "x"));
-      RETURN_IF_ERROR(check_param(op->getOperand(4), C, ea.has_bias != 0, "bias"));
-      RETURN_IF_ERROR(check_same_act(op->getOperand(5), ref, "gate"));
-      RETURN_IF_ERROR(check_param(op->getOperand(6), C, ea.has_gate_bias != 0, "gate_bias"));
-      RETURN_IF_ERROR(check_param(op->getOperand(7), C, true, "gamma"));
-      RETURN_IF_ERROR(check_key(op->getOperand(8), leading_b(ref)));
-      RETURN_IF_ERROR(check_scalar_f32(op->getOperand(9), "drop_rate"));
-      RETURN_IF_ERROR(check_scalar_f32(op->getOperand(10), "eps"));
-      RETURN_IF_ERROR(check_same_act(op->getResult(0), ref, "d_residual"));
-      RETURN_IF_ERROR(check_same_act(op->getResult(1), ref, "dx"));
-      RETURN_IF_ERROR(check_same_act(op->getResult(2), ref, "dgate"));
-      attrs = {ea.bcast_mode, ea.has_bias ? 1 : 0, ea.has_gate_bias ? 1 : 0};
-      opname = "metaljax.fused_gate_drop_res_add_ln_bwd";
     }
     ASSIGN_OR_RETURN(int opcode, Opcode(opname));
     std::vector<int> ins, outs;

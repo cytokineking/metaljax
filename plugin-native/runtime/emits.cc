@@ -433,48 +433,6 @@ bool Program::step_emit(const Entry& e,
       env[e.outs[0]] = out[0];
       break;
     }
-    case kFusedDropResAddLnFwd: {
-      int bcast_mode = at.size() >= 1 ? static_cast<int>(at[0]) : 0;
-      bool has_bias = at.size() >= 2 ? (at[1] != 0) : true;
-      auto out = FusedDropResAddLnForward(
-          {in(0), in(1), in(2), in(3), in(4), in(5), in(6), in(7)},
-          bcast_mode, has_bias);
-      env[e.outs[0]] = out[0];
-      env[e.outs[1]] = out[1];
-      break;
-    }
-    case kFusedDropResAddLnBwd: {
-      int bcast_mode = at.size() >= 1 ? static_cast<int>(at[0]) : 0;
-      auto out = FusedDropResAddLnBackward(
-          {in(0), in(1), in(2), in(3), in(4), in(5), in(6)}, bcast_mode);
-      env[e.outs[0]] = out[0];
-      env[e.outs[1]] = out[1];
-      break;
-    }
-    case kFusedGateDropResAddLnFwd: {
-      int bcast_mode = at.size() >= 1 ? static_cast<int>(at[0]) : 0;
-      bool has_bias = at.size() >= 2 ? (at[1] != 0) : true;
-      bool has_gate_bias = at.size() >= 3 ? (at[2] != 0) : true;
-      auto out = FusedGateDropResAddLnForward(
-          {in(0), in(1), in(2), in(3), in(4), in(5), in(6), in(7), in(8), in(9)},
-          bcast_mode, has_bias, has_gate_bias);
-      env[e.outs[0]] = out[0];
-      env[e.outs[1]] = out[1];
-      break;
-    }
-    case kFusedGateDropResAddLnBwd: {
-      int bcast_mode = at.size() >= 1 ? static_cast<int>(at[0]) : 0;
-      bool has_bias = at.size() >= 2 ? (at[1] != 0) : true;
-      bool has_gate_bias = at.size() >= 3 ? (at[2] != 0) : true;
-      auto out = FusedGateDropResAddLnBackward(
-          {in(0), in(1), in(2), in(3), in(4), in(5), in(6), in(7), in(8), in(9),
-           in(10)},
-          bcast_mode, has_bias, has_gate_bias);
-      env[e.outs[0]] = out[0];
-      env[e.outs[1]] = out[1];
-      env[e.outs[2]] = out[2];
-      break;
-    }
     case kSdpa: {
       // metaljax.sdpa.emit. attrs [q_rec, k_rec, v_rec, dtype, out_dtype,
       //   masks (0/1/2), mask_rec, (mask2_rec), sinks?, sink_rec,

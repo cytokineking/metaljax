@@ -186,8 +186,6 @@ enum Op : int {
   kFusedDropResAddFwd,kFusedDropResAddBwd,
   kFusedGateDropResAddFwd,kFusedGateDropResAddBwd,
   kFusedResLnFwd,kFusedResLnBwd,
-  kFusedDropResAddLnFwd,kFusedDropResAddLnBwd,
-  kFusedGateDropResAddLnFwd,kFusedGateDropResAddLnBwd,
   // M5b: a counted loop msl_scan planned into one generated Metal kernel,
   // and a site where the handler computes on the HOST. Both were lowered by
   // src/metaljax/tape.py; the pseudo-names below are how it asked for them.
