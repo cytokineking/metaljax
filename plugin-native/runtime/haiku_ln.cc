@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -599,7 +600,12 @@ int DparamBucket(int C) {
 
 }  // namespace
 
+// Supports arbitrary leading batch dims >= 2D (e.g. [T, N, N, C], [T, S, N, C])
+// by flattening all leading dims into M while scale/offset remain [C].
 std::vector<mx::array> HaikuLayerNormForward(const std::vector<mx::array>& xs) {
+  if (xs.size() < 4) {
+    throw std::invalid_argument("HaikuLayerNormForward: expected 4 inputs");
+  }
   const auto& x_in = xs[0];
   const mx::Shape orig_shape = x_in.shape();
   if (orig_shape.empty()) {
@@ -612,6 +618,17 @@ std::vector<mx::array> HaikuLayerNormForward(const std::vector<mx::array>& xs) {
   for (size_t i = 0; i + 1 < orig_shape.size(); ++i) {
     M *= orig_shape[i];
     stats_shape.push_back(orig_shape[i]);
+  }
+  if (M > std::numeric_limits<int>::max()) {
+    throw std::invalid_argument("HaikuLayerNormForward: flattened batch M exceeds int32");
+  }
+  if (xs[1].size() != static_cast<size_t>(C) ||
+      xs[2].size() != static_cast<size_t>(C)) {
+    throw std::invalid_argument(
+        "HaikuLayerNormForward: scale and offset must have C elements");
+  }
+  if (xs[3].size() != 1) {
+    throw std::invalid_argument("HaikuLayerNormForward: eps must be a scalar (1 element)");
   }
   stats_shape.push_back(2);
 
@@ -672,8 +689,14 @@ std::vector<mx::array> HaikuLayerNormForward(const std::vector<mx::array>& xs) {
   return {y, mx::reshape(outs[1], stats_shape)};
 }
 
+// Supports arbitrary leading batch dims >= 2D (e.g. [T, N, N, C], [T, S, N, C]).
+// When need_param_grads=false (frozen weights), runs only bwd_v4/bwd_wide for dx
+// with zero intermediate partial allocations.
 std::vector<mx::array> HaikuLayerNormBackward(const std::vector<mx::array>& xs,
                                               bool need_param_grads) {
+  if (xs.size() < 4) {
+    throw std::invalid_argument("HaikuLayerNormBackward: expected 4 inputs");
+  }
   const auto& x_in = xs[0];
   const mx::Shape orig_shape = x_in.shape();
   if (orig_shape.empty()) {
@@ -683,6 +706,18 @@ std::vector<mx::array> HaikuLayerNormBackward(const std::vector<mx::array>& xs,
   const int C = orig_shape.back();
   int64_t M = 1;
   for (size_t i = 0; i + 1 < orig_shape.size(); ++i) M *= orig_shape[i];
+  if (M > std::numeric_limits<int>::max()) {
+    throw std::invalid_argument("HaikuLayerNormBackward: flattened batch M exceeds int32");
+  }
+  if (xs[1].size() != static_cast<size_t>(C)) {
+    throw std::invalid_argument("HaikuLayerNormBackward: scale must have C elements");
+  }
+  if (xs[2].size() != static_cast<size_t>(M) * 2) {
+    throw std::invalid_argument("HaikuLayerNormBackward: stats must have M*2 elements");
+  }
+  if (xs[3].size() != static_cast<size_t>(M) * static_cast<size_t>(C)) {
+    throw std::invalid_argument("HaikuLayerNormBackward: dy must match x element count");
+  }
 
   if (M == 0 || C == 0) {
     return {mx::zeros(orig_shape, dt), mx::zeros({C}, mx::float32),

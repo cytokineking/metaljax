@@ -28,6 +28,38 @@ std::vector<mlx::core::array> TriMulPg4Forward(
 std::vector<mlx::core::array> TriMulPg4Backward(
     const std::vector<mlx::core::array>& xs, bool incoming);
 
+// Native T-batched PG4 Forward (dispatches T==1 through TriMulPg4Forward).
+// xs = {pg [T, N, N, 4C] bf16, bias [4C] bf16,
+//       mask [T, N, N, 1] | [T, N, N] | [1, N, N, 1] | [1, N, N] | [N, N]}
+// Returns: {Y [T, N, N, C] bf16, At [T*C, N, N] bf16, Bt [T*C, N, N] bf16}
+std::vector<mlx::core::array> TriMulPg4BatchedForward(
+    const std::vector<mlx::core::array>& xs, bool incoming);
+
+// Native T-batched PG4 Backward (dispatches T==1 through TriMulPg4Backward).
+// xs = {pg [T, N, N, 4C], bias [4C], mask (batched or broadcast),
+//       At [T*C, N, N] (or [T, C, N, N]), Bt [T*C, N, N] (or [T, C, N, N]),
+//       dY [T, N, N, C]}
+// Returns: {dpg [T, N, N, 4C] bf16}
+std::vector<mlx::core::array> TriMulPg4BatchedBackward(
+    const std::vector<mlx::core::array>& xs, bool incoming);
+
+// Fused PG4 TriMul + Output Transpose + Center LayerNorm Forward.
+// Accepts 3D pg [N, N, 4C] (T=1) or 4D pg [T, N, N, 4C].
+// Controlled by METALJAX_TRIMUL_FUSED_LN (default 1; 0 runs unfused fallback).
+// xs = {pg, bias [4C], mask, ln_scale [C], ln_offset [C], eps [1]}
+// Returns: {Y_ln [..., N, N, C] bf16, At [T*C, N, N] bf16, Bt [T*C, N, N] bf16,
+//           Yt [T*C, N, N] bf16, ln_stats [..., N, N, 2] f32 (mean, rstd)}
+std::vector<mlx::core::array> TriMulPg4LnForward(
+    const std::vector<mlx::core::array>& xs, bool incoming);
+
+// Fused Center LayerNorm Backward (dX only, frozen weights) + Transpose + PG4 TriMul Backward.
+// Accepts 3D pg [N, N, 4C] (T=1) or 4D pg [T, N, N, 4C].
+// xs = {pg, bias [4C], mask, At [T*C, N, N], Bt [T*C, N, N], Yt [T*C, N, N],
+//       ln_stats [..., N, N, 2] f32, ln_scale [C], dY_ln [..., N, N, C]}
+// Returns: {dpg [..., N, N, 4C] bf16}
+std::vector<mlx::core::array> TriMulPg4LnBackward(
+    const std::vector<mlx::core::array>& xs, bool incoming);
+
 }  // namespace metaljax
 
 #endif  // METALJAX_TRI_MUL_H_
