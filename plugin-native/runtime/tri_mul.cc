@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 
 #include "mlx/fast.h"
@@ -709,6 +710,11 @@ std::vector<mx::array> TriMulCoreForward(const std::vector<mx::array>& xs,
   mx::array mask = AsContigBf16(xs[2]);
   const int N = proj.shape(0);
   const int C2 = proj.shape(2);
+  if (C2 % 2 != 0) {
+    throw std::invalid_argument(
+        "TriMulCoreForward: packed channel dim C2 must be divisible by 2, got " +
+        std::to_string(C2));
+  }
   const int C = C2 / 2;
   const int M = N * N;
 
@@ -758,6 +764,11 @@ std::vector<mx::array> TriMulCoreBackward(const std::vector<mx::array>& xs,
   mx::array dY = AsContigBf16(xs[5]);
   const int N = proj.shape(0);
   const int C2 = proj.shape(2);
+  if (C2 % 2 != 0) {
+    throw std::invalid_argument(
+        "TriMulCoreBackward: packed channel dim C2 must be divisible by 2, got " +
+        std::to_string(C2));
+  }
   const int C = C2 / 2;
   const int M = N * N;
 
@@ -807,6 +818,11 @@ std::vector<mx::array> TriMulPg4Forward(const std::vector<mx::array>& xs,
   mx::array mask = AsContigBf16(xs[2]);
   const int N = pg.shape(0);
   const int C4 = pg.shape(2);
+  if (C4 % 4 != 0) {
+    throw std::invalid_argument(
+        "TriMulPg4Forward: packed channel dim C4 must be divisible by 4, got " +
+        std::to_string(C4));
+  }
   const int C = C4 / 4;
   const int M = N * N;
   if (M == 0 || C == 0) {
@@ -851,6 +867,11 @@ std::vector<mx::array> TriMulPg4Backward(const std::vector<mx::array>& xs,
   mx::array dY = AsContigBf16(xs[5]);
   const int N = pg.shape(0);
   const int C4 = pg.shape(2);
+  if (C4 % 4 != 0) {
+    throw std::invalid_argument(
+        "TriMulPg4Backward: packed channel dim C4 must be divisible by 4, got " +
+        std::to_string(C4));
+  }
   const int C = C4 / 4;
   const int M = N * N;
   if (M == 0 || C == 0) {

@@ -14,6 +14,7 @@
 #include <cstring>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 
 #include "mlx/fast.h"
@@ -601,6 +602,9 @@ int DparamBucket(int C) {
 std::vector<mx::array> HaikuLayerNormForward(const std::vector<mx::array>& xs) {
   const auto& x_in = xs[0];
   const mx::Shape orig_shape = x_in.shape();
+  if (orig_shape.empty()) {
+    throw std::invalid_argument("HaikuLayerNormForward: input must have rank >= 1");
+  }
   const mx::Dtype dt = x_in.dtype();
   const int C = orig_shape.back();
   int64_t M = 1;
@@ -672,6 +676,9 @@ std::vector<mx::array> HaikuLayerNormBackward(const std::vector<mx::array>& xs,
                                               bool need_param_grads) {
   const auto& x_in = xs[0];
   const mx::Shape orig_shape = x_in.shape();
+  if (orig_shape.empty()) {
+    throw std::invalid_argument("HaikuLayerNormBackward: input must have rank >= 1");
+  }
   const mx::Dtype dt = x_in.dtype();
   const int C = orig_shape.back();
   int64_t M = 1;

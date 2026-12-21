@@ -1924,7 +1924,7 @@ if ((plane & 3) == 0 && idx4 + 4 <= plane) {
   *(device vec<bfloat16_t, 4>*)(dBias + idx4) =
       vec<bfloat16_t, 4>(bfloat16_t(acc.x), bfloat16_t(acc.y), bfloat16_t(acc.z), bfloat16_t(acc.w));
 } else {
-  for (long i = idx4; i < plane; ++i) {
+  for (long i = idx4; i < plane && i < idx4 + 4; ++i) {
     float acc = 0.0f;
     for (long g = 0; g < nslabs; ++g) acc += dBslab[g * plane + i];
     dBias[i] = bfloat16_t(acc);
@@ -1946,7 +1946,7 @@ if ((plane & 3) == 0 && idx4 + 4 <= plane) {
   *(device vec<bfloat16_t, 4>*)(dBias + idx4) =
       vec<bfloat16_t, 4>(bfloat16_t(acc.x), bfloat16_t(acc.y), bfloat16_t(acc.z), bfloat16_t(acc.w));
 } else {
-  for (long i = idx4; i < plane; ++i) {
+  for (long i = idx4; i < plane && i < idx4 + 4; ++i) {
     float acc = 0.0f; for (long g = 0; g < nbg; ++g) acc += float(dBpart[g * plane + i]);
     dBias[i] = bfloat16_t(acc);
   }
@@ -2336,7 +2336,11 @@ std::vector<mx::array> FlashTriAttnForward(const std::vector<mx::array>& xs) {
   mx::array bias = AsContigBf16(xs[4]);
   if (Q.ndim() != 4) throw std::invalid_argument("FlashTriAttnForward: Q must be 4D");
   const int B = Q.shape(0), N = Q.shape(1), H = Q.shape(2), D = Q.shape(3);
-  const bool use_nax = SelectFlashBackend(D, "FlashTriAttnForward");
+  // MLX fast::metal_kernel promotes input buffers with size() < 8 to `constant`;
+  // NAX kernels cast mask/bias to `const device bf16x4*`, so route tiny inputs
+  // through the scalar-indexed simdgroup kernels (zero fast-path overhead).
+  const bool use_nax = SelectFlashBackend(D, "FlashTriAttnForward") &&
+                       mask.size() >= 8 && bias.size() >= 8;
   if (B == 0 || N == 0 || H == 0) {
     return {mx::zeros({B, N, H, D}, q_dt), mx::zeros({B, H, N, 2}, mx::float32)};
   }
@@ -2390,7 +2394,10 @@ std::vector<mx::array> FlashTriAttnBackward(const std::vector<mx::array>& xs) {
     throw std::invalid_argument("FlashTriAttnBackward: invalid Q or L[B,H,N,2] shape");
   }
   const int B = Q.shape(0), N = Q.shape(1), H = Q.shape(2), D = Q.shape(3);
-  const bool use_nax = SelectFlashBackend(D, "FlashTriAttnBackward");
+  // Route tiny inputs away from NAX `const device` vector casts (mask/bias/L/Drow).
+  const bool use_nax = SelectFlashBackend(D, "FlashTriAttnBackward") &&
+                       mask.size() >= 8 && bias.size() >= 8 &&
+                       long(B) * long(H) * long(N) >= 8;
   if (B == 0 || N == 0 || H == 0) {
     return {mx::zeros({B, N, H, D}, q_dt),
             mx::zeros({B, N, H, D}, k_dt),
@@ -2464,9 +2471,16 @@ std::vector<mx::array> FlashTriAttnBackward(const std::vector<mx::array>& xs) {
   }
 
   const auto& db_k = db_o_n2 ? GetDbF32Kernel() : GetDbBf16Kernel();
-  auto dBias = db_k({dq_db[1]}, {{H, N, N}}, {mx::bfloat16},
-                    {red_grid, 1, 1}, {256, 1, 1},
-                    {}, std::nullopt, false, {})[0];
+  const bool db_tiny = (long(H) * long(N) * long(N) < 8);
+  auto dBias =
+      db_tiny
+          ? mx::astype(
+                mx::sum(db_o_n2 ? dq_db[1] : mx::astype(dq_db[1], mx::float32),
+                        0),
+                mx::bfloat16)
+          : db_k({dq_db[1]}, {{H, N, N}}, {mx::bfloat16},
+                 {red_grid, 1, 1}, {256, 1, 1},
+                 {}, std::nullopt, false, {})[0];
   return {CastIfNeeded(dq_db[0], q_dt),
           CastIfNeeded(dkv[0], k_dt),
           CastIfNeeded(dkv[1], v_dt),
@@ -2484,7 +2498,8 @@ std::vector<mx::array> FlashTriAttnQkvgForward(const std::vector<mx::array>& xs)
     throw std::invalid_argument("FlashTriAttnQkvgForward: QKVG must be [B,N,4,H,D]");
   }
   const int B = QKVG.shape(0), N = QKVG.shape(1), H = QKVG.shape(3), D = QKVG.shape(4);
-  const bool use_nax = SelectFlashBackend(D, "FlashTriAttnQkvgForward");
+  const bool use_nax = SelectFlashBackend(D, "FlashTriAttnQkvgForward") &&
+                       mask.size() >= 8 && bias.size() >= 8;
   if (B == 0 || N == 0 || H == 0) {
     return {mx::zeros({B, N, H, D}, q_dt), mx::zeros({B, H, N, 2}, mx::float32)};
   }
@@ -2535,7 +2550,9 @@ std::vector<mx::array> FlashTriAttnQkvgBackward(const std::vector<mx::array>& xs
     throw std::invalid_argument("FlashTriAttnQkvgBackward: invalid QKVG or L[B,H,N,2] shape");
   }
   const int B = QKVG.shape(0), N = QKVG.shape(1), H = QKVG.shape(3), D = QKVG.shape(4);
-  const bool use_nax = SelectFlashBackend(D, "FlashTriAttnQkvgBackward");
+  const bool use_nax = SelectFlashBackend(D, "FlashTriAttnQkvgBackward") &&
+                       mask.size() >= 8 && bias.size() >= 8 &&
+                       long(B) * long(H) * long(N) >= 8;
   if (B == 0 || N == 0 || H == 0) {
     return {mx::zeros({B, N, 4, H, D}, q_dt), mx::zeros({H, N, N}, bias_dt)};
   }
@@ -2610,9 +2627,16 @@ std::vector<mx::array> FlashTriAttnQkvgBackward(const std::vector<mx::array>& xs
   }
 
   const auto& db_k = db_o_n2 ? GetDbF32Kernel() : GetDbBf16Kernel();
-  auto dBias = db_k({dq_db[1]}, {{H, N, N}}, {mx::bfloat16},
-                    {red_grid, 1, 1}, {256, 1, 1},
-                    {}, std::nullopt, false, {})[0];
+  const bool db_tiny = (long(H) * long(N) * long(N) < 8);
+  auto dBias =
+      db_tiny
+          ? mx::astype(
+                mx::sum(db_o_n2 ? dq_db[1] : mx::astype(dq_db[1], mx::float32),
+                        0),
+                mx::bfloat16)
+          : db_k({dq_db[1]}, {{H, N, N}}, {mx::bfloat16},
+                 {red_grid, 1, 1}, {256, 1, 1},
+                 {}, std::nullopt, false, {})[0];
   auto dQKVG_flat = GetPack4Kernel()(
       {mx::reshape(dq_db[0], {M, HD}), mx::reshape(dkv[0], {M, HD}),
        mx::reshape(dkv[1], {M, HD}), mx::reshape(dg[2], {M, HD})},
