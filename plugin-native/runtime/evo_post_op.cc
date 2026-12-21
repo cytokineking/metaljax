@@ -2446,10 +2446,10 @@ std::vector<mx::array> LaunchDropResAddLnBwdImpl(
         mx::multiply(rstd, mx::subtract(mx::subtract(gs, c1), mx::multiply(xhat, c2))));
     mx::array dres = (dtot.dtype() == dt) ? dtot : mx::astype(dtot, dt);
     mx::array sc = ComputeDropScaleFallback(d, key_2d, batched_key, drop_arr, bcast_mode);
+    mx::array zero = mx::array(0.0f, mx::float32);
     mx::array drop_all = mx::greater_equal(mx::reshape(drop_arr, {1, 1, 1, 1}),
                                            mx::array(1.0f, mx::float32));
-    mx::array dh = mx::where(drop_all, mx::array(0.0f, mx::float32),
-                             mx::multiply(dtot, sc));
+    mx::array dh = mx::where(drop_all, zero, mx::multiply(dtot, sc));
     if (!gated) {
       mx::array dx = (dh.dtype() == dt) ? dh : mx::astype(dh, dt);
       return {mx::reshape(dres, d.orig_shape), mx::reshape(dx, d.orig_shape)};
@@ -2469,9 +2469,12 @@ std::vector<mx::array> LaunchDropResAddLnBwdImpl(
       gv = mx::add(gv, gbf);
     }
     mx::array g = SigmoidFallbackF32(gv);
-    mx::array dx = mx::multiply(dh, g);
-    mx::array dg = mx::multiply(mx::multiply(dx, xv),
-                                mx::subtract(mx::array(1.0f, mx::float32), g));
+    mx::array drop_zero = mx::logical_or(drop_all, mx::equal(sc, zero));
+    mx::array dx = mx::where(drop_all, zero, mx::multiply(dh, g));
+    mx::array dg = mx::where(
+        drop_zero, zero,
+        mx::multiply(mx::multiply(dx, xv),
+                     mx::subtract(mx::array(1.0f, mx::float32), g)));
     if (dx.dtype() != dt) dx = mx::astype(dx, dt);
     if (dg.dtype() != dt) dg = mx::astype(dg, dt);
     return {mx::reshape(dres, d.orig_shape), mx::reshape(dx, d.orig_shape),
@@ -2600,7 +2603,11 @@ std::vector<mx::array> FusedDropResAddForward(
       xv = mx::add(xv, bf);
     }
     if (use_drop) {
-      xv = mx::multiply(xv, ComputeDropScaleFallback(d, key_2d, batched_key, drop_arr, bcast_mode));
+      mx::array zero = mx::array(0.0f, mx::float32);
+      mx::array sc = ComputeDropScaleFallback(d, key_2d, batched_key, drop_arr, bcast_mode);
+      mx::array drop_all = mx::greater_equal(mx::reshape(drop_arr, {1, 1, 1, 1}),
+                                             mx::array(1.0f, mx::float32));
+      xv = mx::where(drop_all, zero, mx::multiply(xv, sc));
     }
     mx::array rf = (res4.dtype() == mx::float32) ? res4 : mx::astype(res4, mx::float32);
     mx::array y = mx::add(rf, xv);
@@ -2658,8 +2665,11 @@ std::vector<mx::array> FusedDropResAddBackward(
 
   if (d.M < 4 || d.C < 8) {
     mx::array dyf = (dy4.dtype() == mx::float32) ? dy4 : mx::astype(dy4, mx::float32);
-    mx::array dx = mx::multiply(
-        dyf, ComputeDropScaleFallback(d, key_2d, batched_key, drop_arr, bcast_mode));
+    mx::array zero = mx::array(0.0f, mx::float32);
+    mx::array sc = ComputeDropScaleFallback(d, key_2d, batched_key, drop_arr, bcast_mode);
+    mx::array drop_all = mx::greater_equal(mx::reshape(drop_arr, {1, 1, 1, 1}),
+                                           mx::array(1.0f, mx::float32));
+    mx::array dx = mx::where(drop_all, zero, mx::multiply(dyf, sc));
     if (dx.dtype() != dt) dx = mx::astype(dx, dt);
     return {mx::reshape(dx, d.orig_shape)};
   }
@@ -2746,7 +2756,11 @@ std::vector<mx::array> FusedGateDropResAddForward(
     }
     mx::array hv = mx::multiply(xv, SigmoidFallbackF32(gv));
     if (use_drop) {
-      hv = mx::multiply(hv, ComputeDropScaleFallback(d, key_2d, batched_key, drop_arr, bcast_mode));
+      mx::array zero = mx::array(0.0f, mx::float32);
+      mx::array sc = ComputeDropScaleFallback(d, key_2d, batched_key, drop_arr, bcast_mode);
+      mx::array drop_all = mx::greater_equal(mx::reshape(drop_arr, {1, 1, 1, 1}),
+                                             mx::array(1.0f, mx::float32));
+      hv = mx::where(drop_all, zero, mx::multiply(hv, sc));
     }
     mx::array rf = (res4.dtype() == mx::float32) ? res4 : mx::astype(res4, mx::float32);
     mx::array y = mx::add(rf, hv);
@@ -2829,9 +2843,14 @@ std::vector<mx::array> FusedGateDropResAddBackward(
   mx::array g4 = mx::reshape(AsContigAct(gate_in, dt), s4);
 
   if (d.M < 4 || d.C < 8) {
+    mx::array zero = mx::array(0.0f, mx::float32);
     mx::array dh = (dy4.dtype() == mx::float32) ? dy4 : mx::astype(dy4, mx::float32);
+    std::optional<mx::array> sc_opt, drop_all_opt;
     if (use_drop) {
-      dh = mx::multiply(dh, ComputeDropScaleFallback(d, key_2d, batched_key, drop_arr, bcast_mode));
+      sc_opt = ComputeDropScaleFallback(d, key_2d, batched_key, drop_arr, bcast_mode);
+      drop_all_opt = mx::greater_equal(mx::reshape(drop_arr, {1, 1, 1, 1}),
+                                       mx::array(1.0f, mx::float32));
+      dh = mx::where(*drop_all_opt, zero, mx::multiply(dh, *sc_opt));
     }
     mx::array xv = (x4.dtype() == mx::float32) ? x4 : mx::astype(x4, mx::float32);
     mx::array gv = (g4.dtype() == mx::float32) ? g4 : mx::astype(g4, mx::float32);
@@ -2851,6 +2870,11 @@ std::vector<mx::array> FusedGateDropResAddBackward(
     mx::array dx = mx::multiply(dh, g);
     mx::array dg = mx::multiply(mx::multiply(dx, xv),
                                 mx::subtract(mx::array(1.0f, mx::float32), g));
+    if (use_drop) {
+      mx::array drop_zero = mx::logical_or(*drop_all_opt, mx::equal(*sc_opt, zero));
+      dx = mx::where(*drop_all_opt, zero, dx);
+      dg = mx::where(drop_zero, zero, dg);
+    }
     if (dx.dtype() != dt) dx = mx::astype(dx, dt);
     if (dg.dtype() != dt) dg = mx::astype(dg, dt);
     return {mx::reshape(dx, d.orig_shape), mx::reshape(dg, d.orig_shape)};
