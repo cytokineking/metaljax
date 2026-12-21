@@ -13,6 +13,7 @@ __pycache__/
 .pytest_cache/
 plugin/build/
 src/metaljax/lib/
+dist/
 .DS_Store
 jax-v0.11.0/
 jax-v0.11.2/

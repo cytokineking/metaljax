@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build THE release wheel and verify it.
 #
-#   scripts/build_native_wheel.sh [--dylib <path>] [--out <dir>]
+#   scripts/build_native_wheel.sh [--dylib <path>] [--mlx-dir <path>] [--out <dir>]
 #
 # Since the Stage-1 retirement (0.11.6) the repository IS native-only, so
 # this is a thin wrapper around `uv build`: the three things it used to work
@@ -32,26 +32,25 @@
 # bit for bit.
 set -euo pipefail
 
-ROOT=/Users/oleg/metaljax
-L=$HOME/.cache/metaljax-bench/logs/mlx-vendoring
-DYLIB=""
-OUT=$HOME/.cache/metaljax-bench/wheels-vendored/native
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DYLIB="${METALJAX_NATIVE_DYLIB:-}"
+MLXDIR="${METALJAX_VENDORED_MLX:-$ROOT/src/metaljax/lib/mlx}"
+OUT="$ROOT/dist"
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --dylib) DYLIB=$2; shift ;;
+    --mlx-dir) MLXDIR=$2; shift ;;
     --out) OUT=$2; shift ;;
-    *) echo "usage: $0 [--dylib <path>] [--out <dir>]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--dylib <path>] [--mlx-dir <path>] [--out <dir>]" >&2; exit 2 ;;
   esac
   shift
 done
-# Default to the gated frozen binary only when --dylib was not given, so an
-# explicit --dylib works even without a frozen-path.txt on disk.
-[ -n "$DYLIB" ] || DYLIB=$(cat "$L/frozen-path.txt")
+# Default to the built plugin dylib when --dylib / METALJAX_NATIVE_DYLIB are unset.
+[ -n "$DYLIB" ] || DYLIB="$ROOT/plugin-native/bazel-bin/metal/libmetal_pjrt_native.dylib"
 
 [ -e "$DYLIB" ] || { echo "no plugin dylib at $DYLIB" >&2; exit 2; }
-MLXDIR=$ROOT/src/metaljax/lib/mlx
-[ -e "$MLXDIR/VENDOR_STAMP" ] || { echo "no vendored MLX at $MLXDIR (scripts/vendor_mlx.sh)" >&2; exit 2; }
+[ -e "$MLXDIR/VENDOR_STAMP" ] || { echo "no vendored MLX at $MLXDIR (set --mlx-dir or METALJAX_VENDORED_MLX, or run scripts/vendor_mlx.sh)" >&2; exit 2; }
 
 VERSION=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' "$ROOT/src/metaljax/__init__.py" | head -1)
 echo "building wheel: version $VERSION, plugin $(basename "$DYLIB")"

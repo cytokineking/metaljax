@@ -26,8 +26,6 @@ works, so the pre-vendoring linkage can be rebuilt for an A/B; that path
 keeps the wheel-relative rpath the pip layout needs.
 """
 
-_DEFAULT_MLX_DIR = "/Users/oleg/metaljax/src/metaljax/lib/mlx"
-
 _BUILD = """\
 package(default_visibility = ["//visibility:public"])
 
@@ -77,7 +75,12 @@ _PRIVATE = ("libmlx_metaljax.dylib", "@loader_path/mlx/lib")
 _PUBLIC = ("libmlx.dylib", "@loader_path/../../mlx/lib")
 
 def _mlx_repository_impl(ctx):
-    mlx_dir = ctx.os.environ.get("METALJAX_MLX_DIR", _DEFAULT_MLX_DIR)
+    env_mlx = ctx.os.environ.get("METALJAX_MLX_DIR", "")
+    if env_mlx:
+        mlx_dir = env_mlx
+    else:
+        # Default to <repo>/src/metaljax/lib/mlx relative to plugin-native/.
+        mlx_dir = str(ctx.workspace_root.dirname.get_child("src").get_child("metaljax").get_child("lib").get_child("mlx"))
     dylib, relative_rpath = _PRIVATE
     if not ctx.path(mlx_dir + "/lib/" + dylib).exists:
         dylib, relative_rpath = _PUBLIC
