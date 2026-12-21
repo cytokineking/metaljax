@@ -27,6 +27,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -148,12 +149,21 @@ using f16x4 = vec<half, 4>;
 using i8x2 = vec<int8_t, 2>;
 using i8x4 = vec<int8_t, 4>;
 
-inline float safe_inv_scale(float amax) {
-  return (isfinite(amax) && amax > 0.0f) ? (127.0f / amax) : 0.0f;
+inline bool f2_has_nonfinite(float2 v) {
+  return !isfinite(v[0]) || !isfinite(v[1]);
 }
 
-inline float safe_scale(float amax) {
-  return (isfinite(amax) && amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+inline bool f4_has_nonfinite(float4 v) {
+  return !isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2]) || !isfinite(v[3]);
+}
+
+inline float safe_inv_scale_checked(float amax, bool row_bad) {
+  return (!row_bad && isfinite(amax) && amax > 0.0f) ? (127.0f / amax) : 0.0f;
+}
+
+inline float safe_scale_checked(float amax, bool row_bad) {
+  if (row_bad || !isfinite(amax)) return NAN;
+  return (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
 }
 
 inline int8_t quant_i8(float v, float inv_scale) {
@@ -209,30 +219,37 @@ std::string MakeQuantRowVecBody(const char* msl_type) {
      << "if (K == 64u) {\n"
      << "  const uint j = lane * 2u;\n"
      << "  float2 v = load_f2(xr + j);\n"
-     << "  float amax = simd_max(fmax(fabs(v[0]), fabs(v[1])));\n"
-     << "  float inv_s = safe_inv_scale(amax);\n"
-     << "  *(device i8x2*)(qr + j) = i8x2(quant_i8(v[0], inv_s), quant_i8(v[1], inv_s));\n"
-     << "  if (lane == 0u) x_scale[row] = safe_scale(amax);\n"
+     << "  bool bad = f2_has_nonfinite(v);\n"
+     << "  bool row_bad = simd_any(bad);\n"
+     << "  float amax = simd_max(bad ? 0.0f : fmax(fabs(v[0]), fabs(v[1])));\n"
+     << "  float inv_s = safe_inv_scale_checked(amax, row_bad);\n"
+     << "  *(device i8x2*)(qr + j) = row_bad ? i8x2(int8_t(0)) : i8x2(quant_i8(v[0], inv_s), quant_i8(v[1], inv_s));\n"
+     << "  if (lane == 0u) x_scale[row] = safe_scale_checked(amax, row_bad);\n"
      << "  return;\n"
      << "}\n"
      << "if (K == 128u) {\n"
      << "  const uint j = lane * 4u;\n"
      << "  float4 v0 = load_f4(xr + j);\n"
-     << "  float amax = simd_max(f4_amax(v0));\n"
-     << "  float inv_s = safe_inv_scale(amax);\n"
-     << "  *(device i8x4*)(qr + j) = quant_f4(v0, inv_s);\n"
-     << "  if (lane == 0u) x_scale[row] = safe_scale(amax);\n"
+     << "  bool bad = f4_has_nonfinite(v0);\n"
+     << "  bool row_bad = simd_any(bad);\n"
+     << "  float amax = simd_max(bad ? 0.0f : f4_amax(v0));\n"
+     << "  float inv_s = safe_inv_scale_checked(amax, row_bad);\n"
+     << "  *(device i8x4*)(qr + j) = row_bad ? i8x4(int8_t(0)) : quant_f4(v0, inv_s);\n"
+     << "  if (lane == 0u) x_scale[row] = safe_scale_checked(amax, row_bad);\n"
      << "  return;\n"
      << "}\n"
      << "if (K == 256u) {\n"
      << "  const uint j0 = lane * 4u, j1 = j0 + 128u;\n"
      << "  float4 v0 = load_f4(xr + j0);\n"
      << "  float4 v1 = load_f4(xr + j1);\n"
-     << "  float amax = simd_max(fmax(f4_amax(v0), f4_amax(v1)));\n"
-     << "  float inv_s = safe_inv_scale(amax);\n"
-     << "  *(device i8x4*)(qr + j0) = quant_f4(v0, inv_s);\n"
-     << "  *(device i8x4*)(qr + j1) = quant_f4(v1, inv_s);\n"
-     << "  if (lane == 0u) x_scale[row] = safe_scale(amax);\n"
+     << "  bool b0 = f4_has_nonfinite(v0), b1 = f4_has_nonfinite(v1);\n"
+     << "  bool row_bad = simd_any(b0 || b1);\n"
+     << "  float lm = fmax(b0 ? 0.0f : f4_amax(v0), b1 ? 0.0f : f4_amax(v1));\n"
+     << "  float amax = simd_max(lm);\n"
+     << "  float inv_s = safe_inv_scale_checked(amax, row_bad);\n"
+     << "  *(device i8x4*)(qr + j0) = row_bad ? i8x4(int8_t(0)) : quant_f4(v0, inv_s);\n"
+     << "  *(device i8x4*)(qr + j1) = row_bad ? i8x4(int8_t(0)) : quant_f4(v1, inv_s);\n"
+     << "  if (lane == 0u) x_scale[row] = safe_scale_checked(amax, row_bad);\n"
      << "  return;\n"
      << "}\n"
      << "if (K == 384u) {\n"
@@ -240,12 +257,15 @@ std::string MakeQuantRowVecBody(const char* msl_type) {
      << "  float4 v0 = load_f4(xr + j0);\n"
      << "  float4 v1 = load_f4(xr + j1);\n"
      << "  float4 v2 = load_f4(xr + j2);\n"
-     << "  float amax = simd_max(fmax(fmax(f4_amax(v0), f4_amax(v1)), f4_amax(v2)));\n"
-     << "  float inv_s = safe_inv_scale(amax);\n"
-     << "  *(device i8x4*)(qr + j0) = quant_f4(v0, inv_s);\n"
-     << "  *(device i8x4*)(qr + j1) = quant_f4(v1, inv_s);\n"
-     << "  *(device i8x4*)(qr + j2) = quant_f4(v2, inv_s);\n"
-     << "  if (lane == 0u) x_scale[row] = safe_scale(amax);\n"
+     << "  bool b0 = f4_has_nonfinite(v0), b1 = f4_has_nonfinite(v1), b2 = f4_has_nonfinite(v2);\n"
+     << "  bool row_bad = simd_any(b0 || b1 || b2);\n"
+     << "  float lm = fmax(fmax(b0 ? 0.0f : f4_amax(v0), b1 ? 0.0f : f4_amax(v1)), b2 ? 0.0f : f4_amax(v2));\n"
+     << "  float amax = simd_max(lm);\n"
+     << "  float inv_s = safe_inv_scale_checked(amax, row_bad);\n"
+     << "  *(device i8x4*)(qr + j0) = row_bad ? i8x4(int8_t(0)) : quant_f4(v0, inv_s);\n"
+     << "  *(device i8x4*)(qr + j1) = row_bad ? i8x4(int8_t(0)) : quant_f4(v1, inv_s);\n"
+     << "  *(device i8x4*)(qr + j2) = row_bad ? i8x4(int8_t(0)) : quant_f4(v2, inv_s);\n"
+     << "  if (lane == 0u) x_scale[row] = safe_scale_checked(amax, row_bad);\n"
      << "  return;\n"
      << "}\n"
      << "if (K == 512u) {\n"
@@ -254,25 +274,35 @@ std::string MakeQuantRowVecBody(const char* msl_type) {
      << "  float4 v1 = load_f4(xr + j1);\n"
      << "  float4 v2 = load_f4(xr + j2);\n"
      << "  float4 v3 = load_f4(xr + j3);\n"
-     << "  float amax = simd_max(fmax(fmax(f4_amax(v0), f4_amax(v1)), fmax(f4_amax(v2), f4_amax(v3))));\n"
-     << "  float inv_s = safe_inv_scale(amax);\n"
-     << "  *(device i8x4*)(qr + j0) = quant_f4(v0, inv_s);\n"
-     << "  *(device i8x4*)(qr + j1) = quant_f4(v1, inv_s);\n"
-     << "  *(device i8x4*)(qr + j2) = quant_f4(v2, inv_s);\n"
-     << "  *(device i8x4*)(qr + j3) = quant_f4(v3, inv_s);\n"
-     << "  if (lane == 0u) x_scale[row] = safe_scale(amax);\n"
+     << "  bool b0 = f4_has_nonfinite(v0), b1 = f4_has_nonfinite(v1);\n"
+     << "  bool b2 = f4_has_nonfinite(v2), b3 = f4_has_nonfinite(v3);\n"
+     << "  bool row_bad = simd_any(b0 || b1 || b2 || b3);\n"
+     << "  float lm = fmax(fmax(b0 ? 0.0f : f4_amax(v0), b1 ? 0.0f : f4_amax(v1)),\n"
+     << "                  fmax(b2 ? 0.0f : f4_amax(v2), b3 ? 0.0f : f4_amax(v3)));\n"
+     << "  float amax = simd_max(lm);\n"
+     << "  float inv_s = safe_inv_scale_checked(amax, row_bad);\n"
+     << "  *(device i8x4*)(qr + j0) = row_bad ? i8x4(int8_t(0)) : quant_f4(v0, inv_s);\n"
+     << "  *(device i8x4*)(qr + j1) = row_bad ? i8x4(int8_t(0)) : quant_f4(v1, inv_s);\n"
+     << "  *(device i8x4*)(qr + j2) = row_bad ? i8x4(int8_t(0)) : quant_f4(v2, inv_s);\n"
+     << "  *(device i8x4*)(qr + j3) = row_bad ? i8x4(int8_t(0)) : quant_f4(v3, inv_s);\n"
+     << "  if (lane == 0u) x_scale[row] = safe_scale_checked(amax, row_bad);\n"
      << "  return;\n"
      << "}\n"
+     << "bool local_bad = false;\n"
      << "float local_max = 0.0f;\n"
      << "for (uint j = lane * 4u; j < K; j += 128u) {\n"
-     << "  local_max = fmax(local_max, f4_amax(load_f4(xr + j)));\n"
+     << "  float4 v = load_f4(xr + j);\n"
+     << "  bool bad = f4_has_nonfinite(v);\n"
+     << "  local_bad = local_bad || bad;\n"
+     << "  if (!bad) local_max = fmax(local_max, f4_amax(v));\n"
      << "}\n"
+     << "bool row_bad = simd_any(local_bad);\n"
      << "float amax = simd_max(local_max);\n"
-     << "float inv_s = safe_inv_scale(amax);\n"
+     << "float inv_s = safe_inv_scale_checked(amax, row_bad);\n"
      << "for (uint j = lane * 4u; j < K; j += 128u) {\n"
-     << "  *(device i8x4*)(qr + j) = quant_f4(load_f4(xr + j), inv_s);\n"
+     << "  *(device i8x4*)(qr + j) = row_bad ? i8x4(int8_t(0)) : quant_f4(load_f4(xr + j), inv_s);\n"
      << "}\n"
-     << "if (lane == 0u) x_scale[row] = safe_scale(amax);\n";
+     << "if (lane == 0u) x_scale[row] = safe_scale_checked(amax, row_bad);\n";
   return ss.str();
 }
 
@@ -284,16 +314,23 @@ const uint row = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_thread
 if (row >= M) return;
 const uint lane = thread_index_in_simdgroup;
 const ulong off = ulong(row) * ulong(K);
+bool local_bad = false;
 float local_max = 0.0f;
 for (uint j = lane; j < K; j += 32u) {
-  local_max = fmax(local_max, fabs(float(x[off + j])));
+  float v = float(x[off + j]);
+  if (!isfinite(v)) {
+    local_bad = true;
+  } else {
+    local_max = fmax(local_max, fabs(v));
+  }
 }
+bool row_bad = simd_any(local_bad);
 float amax = simd_max(local_max);
-float inv_s = safe_inv_scale(amax);
+float inv_s = safe_inv_scale_checked(amax, row_bad);
 for (uint j = lane; j < K; j += 32u) {
-  x_q[off + j] = quant_i8(float(x[off + j]), inv_s);
+  x_q[off + j] = row_bad ? int8_t(0) : quant_i8(float(x[off + j]), inv_s);
 }
-if (lane == 0u) x_scale[row] = safe_scale(amax);
+if (lane == 0u) x_scale[row] = safe_scale_checked(amax, row_bad);
 )MSL";
 }
 
@@ -349,7 +386,10 @@ void EmitGemmBranch(
     bool trans_b,
     bool has_bias,
     bool apply_relu,
-    bool interior) {
+    bool interior,
+    const char* x_scale_name = "x_scale",
+    const char* w_scale_name = "w_scale",
+    const char* out_name = "out") {
   if (tp.bk == 0) {
     EmitSliceA(ss, "tA", interior, tp.bm, 0, "0");
     EmitSliceB(ss, "tB", interior, tp.bn, 0, trans_b, "0");
@@ -375,11 +415,11 @@ void EmitGemmBranch(
   }
   ss << "  if (int(tid) < " << tp.bm << ") {\n"
      << "    const int mr = m0 + int(tid);\n"
-     << "    s_x[tid] = " << (interior ? "x_scale[mr]" : "(mr < M) ? x_scale[mr] : 0.0f") << ";\n"
+     << "    s_x[tid] = " << (interior ? std::string(x_scale_name) + "[mr]" : "(mr < M) ? " + std::string(x_scale_name) + "[mr] : 0.0f") << ";\n"
      << "  }\n"
      << "  if (int(tid) < " << tp.bn << ") {\n"
      << "    const int nc = n0 + int(tid);\n"
-     << "    s_w[tid] = " << (interior ? "w_scale[nc]" : "(nc < N) ? w_scale[nc] : 0.0f") << ";\n";
+     << "    s_w[tid] = " << (interior ? std::string(w_scale_name) + "[nc]" : "(nc < N) ? " + std::string(w_scale_name) + "[nc] : 0.0f") << ";\n";
   if (has_bias) {
     ss << "    s_b[tid] = " << (interior ? "float(bias[nc])" : "(nc < N) ? float(bias[nc]) : 0.0f") << ";\n";
   }
@@ -399,9 +439,9 @@ void EmitGemmBranch(
     ss << "      v += s_b[n_loc];\n";
   }
   if (apply_relu) {
-    ss << "      v = max(v, 0.0f);\n";
+    ss << "      v = isnan(v) ? v : max(v, 0.0f);\n";
   }
-  ss << "      out[long(m0 + m_loc) * long(N) + long(n0 + n_loc)] = bf16(v);\n";
+  ss << "      " << out_name << "[long(m0 + m_loc) * long(N) + long(n0 + n_loc)] = bf16(v);\n";
   if (!interior) {
     ss << "      }\n";
   }
@@ -443,6 +483,48 @@ std::string MakeInt8NaxGemmBody(
   EmitGemmBranch(ss, tp, trans_b, has_bias, apply_relu, /*interior=*/true);
   ss << "} else {\n";
   EmitGemmBranch(ss, tp, trans_b, has_bias, apply_relu, /*interior=*/false);
+  ss << "}\n";
+  return ss.str();
+}
+
+std::string MakeInt8NaxBmmBody(const TileParams& tp) {
+  std::ostringstream ss;
+  ss << "const int b = int(threadgroup_position_in_grid.z);\n"
+     << "const int M = a_q_shape[1];\n"
+     << "const int K = a_q_shape[2];\n"
+     << "const int N = b_q_shape[1];\n"
+     << "const int m0 = int(threadgroup_position_in_grid.y) * " << tp.bm << ";\n"
+     << "const int n0 = int(threadgroup_position_in_grid.x) * " << tp.bn << ";\n"
+     << "const uint tid = thread_position_in_threadgroup.x;\n"
+     << "if (m0 >= M || n0 >= N) return;\n"
+     << "const long a_batch_off = long(b) * long(M) * long(K);\n"
+     << "const long b_batch_off = long(b) * long(N) * long(K);\n"
+     << "const long o_batch_off = long(b) * long(M) * long(N);\n"
+     << "const device float* a_s = a_scale + long(b) * long(M);\n"
+     << "const device float* b_s = b_scale + long(b) * long(N);\n"
+     << "device bf16* out_b = out + o_batch_off;\n"
+     << "threadgroup float s_x[" << tp.bm << "];\n"
+     << "threadgroup float s_w[" << tp.bn << "];\n"
+     << "constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(\n"
+     << "    " << tp.bm << ", " << tp.bn << ", ";
+  if (tp.bk == 0) {
+    ss << "static_cast<int>(metal::dynamic_extent)";
+  } else {
+    ss << tp.bk;
+  }
+  ss << ", false, true, false,\n"
+     << "    mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);\n"
+     << "mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<" << kSimdgroups << ">> op;\n"
+     << "using mat_i8_t = metal::tensor<device int8_t, metal::dextents<int, 2>, metal::tensor_inline>;\n"
+     << "mat_i8_t tA_all((device int8_t*)a_q + a_batch_off, metal::dextents<int, 2>(K, M));\n"
+     << "mat_i8_t tB_all((device int8_t*)b_q + b_batch_off, metal::dextents<int, 2>(K, N));\n"
+     << "const bool interior = (m0 + " << tp.bm << " <= M) && (n0 + " << tp.bn << " <= N);\n"
+     << "if (interior) {\n";
+  EmitGemmBranch(ss, tp, /*trans_b=*/true, /*has_bias=*/false, /*apply_relu=*/false,
+                 /*interior=*/true, "a_s", "b_s", "out_b");
+  ss << "} else {\n";
+  EmitGemmBranch(ss, tp, /*trans_b=*/true, /*has_bias=*/false, /*apply_relu=*/false,
+                 /*interior=*/false, "a_s", "b_s", "out_b");
   ss << "}\n";
   return ss.str();
 }
@@ -610,6 +692,23 @@ const mx::fast::CustomKernelFunction& GetInt8GemmKernel(
   return ins->second;
 }
 
+const mx::fast::CustomKernelFunction& GetInt8BmmKernel(Int8TileConfig cfg) {
+  static std::mutex mu;
+  static std::unordered_map<std::string, mx::fast::CustomKernelFunction> cache;
+  const TileParams tp = ParamsFor(cfg);
+  std::string name = std::string("fbc_nax_i8_bmm_") + tp.tag + "_nt";
+  std::lock_guard<std::mutex> lock(mu);
+  auto it = cache.find(name);
+  if (it != cache.end()) return it->second;
+  auto [ins, _] = cache.emplace(
+      name,
+      mx::fast::metal_kernel(
+          name, {"a_q", "a_scale", "b_q", "b_scale"}, {"out"},
+          MakeInt8NaxBmmBody(tp),
+          kInt8NaxHeader, /*ensure_row_contiguous=*/true, /*atomic_outputs=*/false));
+  return ins->second;
+}
+
 const mx::fast::CustomKernelFunction& GetInt8RawKernel(
     Int8TileConfig cfg, bool trans_b) {
   static std::mutex mu;
@@ -644,15 +743,20 @@ const mx::fast::CustomKernelFunction& GetInt8RawScalarKernel(bool trans_b) {
 
 QuantizedActInt8 QuantizeRowMlxFallback(const mx::array& x) {
   mx::array xf = (x.dtype() == mx::float32) ? x : mx::astype(x, mx::float32);
-  mx::array amax = mx::max(mx::abs(xf), /*axis=*/-1, /*keepdims=*/true);
+  mx::array is_fin = mx::isfinite(xf);
+  mx::array any_bad = mx::any(mx::logical_not(is_fin), /*axis=*/-1, /*keepdims=*/true);
   mx::array zero = mx::array(0.0f, mx::float32);
+  mx::array nan_v = mx::array(std::numeric_limits<float>::quiet_NaN(), mx::float32);
   mx::array k127 = mx::array(127.0f, mx::float32);
-  mx::array valid = mx::logical_and(mx::isfinite(amax), mx::greater(amax, zero));
+  mx::array xf_fin = mx::where(is_fin, xf, zero);
+  mx::array amax = mx::max(mx::abs(xf_fin), /*axis=*/-1, /*keepdims=*/true);
+  mx::array valid = mx::logical_and(mx::logical_not(any_bad), mx::greater(amax, zero));
   mx::array scale = mx::where(
-      valid, mx::multiply(amax, mx::array(1.0f / 127.0f, mx::float32)), zero);
+      any_bad, nan_v,
+      mx::where(valid, mx::multiply(amax, mx::array(1.0f / 127.0f, mx::float32)), zero));
   mx::array inv_scale = mx::where(valid, mx::divide(k127, amax), zero);
   mx::array q = mx::astype(
-      mx::clip(mx::round(mx::multiply(xf, inv_scale)),
+      mx::clip(mx::round(mx::multiply(xf_fin, inv_scale)),
                mx::array(-127.0f, mx::float32), k127),
       mx::int8);
   return {mx::contiguous(q), mx::contiguous(mx::squeeze(scale, -1))};
@@ -786,7 +890,8 @@ mx::array Int8NaxGemm(
                         mx::reshape(AsContigF32(AsContigBf16(*bias_bf16)), {1, N}));
     }
     if (apply_relu) {
-      out_f32 = mx::maximum(out_f32, mx::array(0.0f, mx::float32));
+      mx::array z = mx::array(0.0f, mx::float32);
+      out_f32 = mx::where(mx::isnan(out_f32), out_f32, mx::maximum(out_f32, z));
     }
     return mx::contiguous(mx::astype(out_f32, mx::bfloat16));
   }
@@ -825,6 +930,145 @@ mx::array Int8NaxLinear(
   QuantizedWeightInt8 w_q =
       QuantizeWeightsPerChannelInt8(w_bf16, /*transpose_for_nt=*/true);
   return Int8NaxLinearPreQuant(x_bf16, w_q, bias_bf16, apply_relu);
+}
+
+mx::array Int8NaxLinearPreQuantNd(
+    const mx::array& x_in,
+    const mx::array& w_i8,
+    const mx::array& w_scale,
+    const std::optional<mx::array>& bias,
+    bool apply_relu) {
+  if (x_in.ndim() < 1) {
+    throw std::invalid_argument("Int8NaxLinearPreQuantNd expects rank >= 1 x");
+  }
+  const mx::Shape x_shape = x_in.shape();
+  const int K = x_shape.back();
+  const int N = w_i8.shape(0);
+  int64_t M64 = 1;
+  mx::Shape y_shape;
+  for (size_t i = 0; i + 1 < x_shape.size(); ++i) {
+    M64 *= x_shape[i];
+    y_shape.push_back(x_shape[i]);
+  }
+  y_shape.push_back(N);
+  if (M64 > std::numeric_limits<int>::max()) {
+    throw std::invalid_argument("Int8NaxLinearPreQuantNd flattened M exceeds int32");
+  }
+  const int M = static_cast<int>(M64);
+  if (M == 0 || N == 0) {
+    return mx::zeros(y_shape, mx::bfloat16);
+  }
+  mx::array x2d = mx::reshape(AsContig(x_in), {M, K});
+  QuantizedWeightInt8 wq{w_i8, w_scale, /*transposed=*/true};
+  mx::array y2d = Int8NaxLinearPreQuant(x2d, wq, bias, apply_relu);
+  return mx::reshape(y2d, y_shape);
+}
+
+mx::array Int8NaxGemmNd(
+    const mx::array& x_i8_in,
+    const mx::array& x_scale_in,
+    const mx::array& w_i8,
+    const mx::array& w_scale,
+    const std::optional<mx::array>& bias,
+    bool apply_relu,
+    bool w_transposed) {
+  if (x_i8_in.ndim() < 1) {
+    throw std::invalid_argument("Int8NaxGemmNd expects rank >= 1 x_i8");
+  }
+  const mx::Shape x_shape = x_i8_in.shape();
+  const int K = x_shape.back();
+  const int N = w_transposed ? w_i8.shape(0) : w_i8.shape(1);
+  int64_t M64 = 1;
+  mx::Shape y_shape;
+  for (size_t i = 0; i + 1 < x_shape.size(); ++i) {
+    M64 *= x_shape[i];
+    y_shape.push_back(x_shape[i]);
+  }
+  y_shape.push_back(N);
+  if (M64 > std::numeric_limits<int>::max()) {
+    throw std::invalid_argument("Int8NaxGemmNd flattened M exceeds int32");
+  }
+  const int M = static_cast<int>(M64);
+  if (x_scale_in.size() != static_cast<size_t>(M)) {
+    throw std::invalid_argument("Int8NaxGemmNd x_scale element count mismatch");
+  }
+  if (M == 0 || N == 0) {
+    return mx::zeros(y_shape, mx::bfloat16);
+  }
+  mx::array x2d = mx::reshape(AsContig(x_i8_in), {M, K});
+  mx::array xs1d = mx::reshape(AsContigF32(x_scale_in), {M});
+  mx::array y2d = Int8NaxGemm(x2d, xs1d, w_i8, w_scale, bias, apply_relu, w_transposed);
+  return mx::reshape(y2d, y_shape);
+}
+
+mx::array Int8NaxBmm(
+    const mx::array& a_in,
+    const mx::array& b_in,
+    bool trans_a,
+    bool trans_b) {
+  if (a_in.ndim() != 3 || b_in.ndim() != 3) {
+    throw std::invalid_argument("Int8NaxBmm expects 3D inputs [B, d0, d1]");
+  }
+  const int B = a_in.shape(0);
+  if (b_in.shape(0) != B) {
+    throw std::invalid_argument("Int8NaxBmm batch dimension mismatch");
+  }
+  const int M = trans_a ? a_in.shape(2) : a_in.shape(1);
+  const int K = trans_a ? a_in.shape(1) : a_in.shape(2);
+  const int Kb = trans_b ? b_in.shape(2) : b_in.shape(1);
+  const int N = trans_b ? b_in.shape(1) : b_in.shape(2);
+  if (Kb != K) {
+    throw std::invalid_argument("Int8NaxBmm inner dimension K mismatch");
+  }
+  if (K > kMaxSymmetricSafeK) {
+    throw std::invalid_argument(
+        "Int8NaxBmm K exceeds safe int32 accumulator limit (133144)");
+  }
+  if (B == 0 || M == 0 || N == 0 || K == 0) {
+    return mx::zeros({B, M, N}, mx::bfloat16);
+  }
+  if (static_cast<int64_t>(B) * M > std::numeric_limits<int>::max() ||
+      static_cast<int64_t>(B) * N > std::numeric_limits<int>::max()) {
+    throw std::invalid_argument("Int8NaxBmm flattened batch*rows exceeds int32");
+  }
+
+  // Canonicalize both operands to contiguous-K row-major layouts:
+  //   a_mk: [B, M, K] -> a_q [B, M, K], a_scale [B, M]
+  //   b_nk: [B, N, K] -> b_q [B, N, K], b_scale [B, N]
+  // When trans_a=false / trans_b=true (e.g. TriMul ab_bmm), zero transposes occur.
+  mx::array a_mk = trans_a
+      ? mx::contiguous(mx::transpose(a_in, {0, 2, 1}))
+      : AsContig(a_in);
+  mx::array b_nk = trans_b
+      ? AsContig(b_in)
+      : mx::contiguous(mx::transpose(b_in, {0, 2, 1}));
+
+  QuantizedActInt8 aq2d = QuantizeActPerRowInt8(mx::reshape(a_mk, {B * M, K}));
+  QuantizedActInt8 bq2d = QuantizeActPerRowInt8(mx::reshape(b_nk, {B * N, K}));
+  mx::array a_q = mx::reshape(aq2d.x_q, {B, M, K});
+  mx::array a_s = mx::reshape(aq2d.x_scale, {B, M});
+  mx::array b_q = mx::reshape(bq2d.x_q, {B, N, K});
+  mx::array b_s = mx::reshape(bq2d.x_scale, {B, N});
+
+  // Route tiny shapes (MLX constant buffer promotion) or non-NAX GPUs through
+  // a dequantized FP32 batched matmul fallback (preserves NAN rows cleanly).
+  const bool use_nax =
+      Int8NaxSupported() && M >= 8 && N >= 8 && K >= 8;
+  if (!use_nax) {
+    mx::array a_dq = mx::multiply(mx::astype(a_q, mx::float32), mx::reshape(a_s, {B, M, 1}));
+    mx::array b_dq = mx::multiply(mx::astype(b_q, mx::float32), mx::reshape(b_s, {B, N, 1}));
+    mx::array out_f32 = mx::matmul(a_dq, mx::swapaxes(b_dq, -1, -2));
+    return mx::contiguous(mx::astype(out_f32, mx::bfloat16));
+  }
+
+  const Int8TileConfig cfg = SelectTileConfig(M, N, K);
+  const TileParams tp = ParamsFor(cfg);
+  const int m_tiles = (M + tp.bm - 1) / tp.bm;
+  const int n_tiles = (N + tp.bn - 1) / tp.bn;
+  const auto& k = GetInt8BmmKernel(cfg);
+  return k({a_q, a_s, b_q, b_s}, {{B, M, N}}, {mx::bfloat16},
+           {n_tiles * kThreadsPerTg, m_tiles, B}, {kThreadsPerTg, 1, 1},
+           {}, std::nullopt, false, {})[0];
 }
 
 mx::array Int8NaxMatmulRaw(

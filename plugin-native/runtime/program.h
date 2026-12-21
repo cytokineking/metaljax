@@ -182,8 +182,10 @@ enum Op : int {
   kTriMulPg4LnInFwd,kTriMulPg4LnInBwd,
   kPairTransitionFwd,kPairTransitionResFwd,
   kPairTransitionBwd,kPairTransitionResBwd,
+  kPairTransitionInt8Fwd,kPairTransitionInt8Bwd,
   kInt8NaxMatmulRaw,kInt8NaxMatmulRawNt,
   kInt8NaxLinear,kInt8NaxLinearRelu,
+  kInt8NaxLinearPreQuant,kInt8NaxLinearI8In,kInt8NaxBmm,
   kThreefry2x32,
   // M5b: a counted loop msl_scan planned into one generated Metal kernel,
   // and a site where the handler computes on the HOST. Both were lowered by
