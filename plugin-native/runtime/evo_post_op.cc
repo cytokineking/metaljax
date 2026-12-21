@@ -84,6 +84,24 @@ inline void store_v4(device bf16* p, float4 v) {
 inline void store_v4(device float* p, float4 v) {
   *(device float4*)p = v;
 }
+inline float2 store_round_v2(device bf16* p, float2 v) {
+  bf16x2 q = bf16x2(bf16(v[0]), bf16(v[1]));
+  *(device bf16x2*)p = q;
+  return float2(float(q[0]), float(q[1]));
+}
+inline float2 store_round_v2(device float* p, float2 v) {
+  *(device float2*)p = v;
+  return v;
+}
+inline float4 store_round_v4(device bf16* p, float4 v) {
+  bf16x4 q = bf16x4(bf16(v[0]), bf16(v[1]), bf16(v[2]), bf16(v[3]));
+  *(device bf16x4*)p = q;
+  return float4(float(q[0]), float(q[1]), float(q[2]), float(q[3]));
+}
+inline float4 store_round_v4(device float* p, float4 v) {
+  *(device float4*)p = v;
+  return v;
+}
 
 inline uint rotl32(uint x, uint d) {
   return (x << d) | (x >> (32u - d));
@@ -761,8 +779,7 @@ const mx::fast::CustomKernelFunction& GetFusedResLnFwdKernel(
        << "threadgroup float sm_var[4];\n"
        << "float s = 0.0f;\n"
        << "for (uint j = tid * 4u; j < C; j += 512u) {\n"
-       << "  float4 v = load_f4(rr + j) + load_f4(dr + j);\n"
-       << "  store_v4(ro + j, v);\n"
+       << "  float4 v = store_round_v4(ro + j, load_f4(rr + j) + load_f4(dr + j));\n"
        << "  s += (v[0] + v[1]) + (v[2] + v[3]);\n"
        << "}\n"
        << "s = simd_sum(s);\n"
@@ -793,8 +810,7 @@ const mx::fast::CustomKernelFunction& GetFusedResLnFwdKernel(
        << "device " << Ta << "* lo = ln_out + rbase;\n"
        << "if (C == 64u) {\n"
        << "  const uint j = lane * 2u;\n"
-       << "  float2 v = load_f2(rr + j) + load_f2(dr + j);\n"
-       << "  store_v2(ro + j, v);\n"
+       << "  float2 v = store_round_v2(ro + j, load_f2(rr + j) + load_f2(dr + j));\n"
        << "  float mean = simd_sum(v[0] + v[1]) * (1.0f / 64.0f);\n"
        << "  float2 d = v - mean;\n"
        << "  float rstd = rsqrt(simd_sum(d[0]*d[0] + d[1]*d[1]) * (1.0f / 64.0f) + eps_val);\n"
@@ -803,8 +819,7 @@ const mx::fast::CustomKernelFunction& GetFusedResLnFwdKernel(
        << "}\n"
        << "if (C == 128u) {\n"
        << "  const uint j = lane * 4u;\n"
-       << "  float4 v = load_f4(rr + j) + load_f4(dr + j);\n"
-       << "  store_v4(ro + j, v);\n"
+       << "  float4 v = store_round_v4(ro + j, load_f4(rr + j) + load_f4(dr + j));\n"
        << "  float mean = simd_sum((v[0] + v[1]) + (v[2] + v[3])) * (1.0f / 128.0f);\n"
        << "  float4 d = v - mean;\n"
        << "  float rstd = rsqrt(simd_sum((d[0]*d[0] + d[1]*d[1]) + (d[2]*d[2] + d[3]*d[3])) * (1.0f / 128.0f) + eps_val);\n"
@@ -813,9 +828,8 @@ const mx::fast::CustomKernelFunction& GetFusedResLnFwdKernel(
        << "}\n"
        << "if (C == 256u) {\n"
        << "  const uint j0 = lane * 4u, j1 = j0 + 128u;\n"
-       << "  float4 v0 = load_f4(rr + j0) + load_f4(dr + j0);\n"
-       << "  float4 v1 = load_f4(rr + j1) + load_f4(dr + j1);\n"
-       << "  store_v4(ro + j0, v0); store_v4(ro + j1, v1);\n"
+       << "  float4 v0 = store_round_v4(ro + j0, load_f4(rr + j0) + load_f4(dr + j0));\n"
+       << "  float4 v1 = store_round_v4(ro + j1, load_f4(rr + j1) + load_f4(dr + j1));\n"
        << "  float s = ((v0[0] + v0[1]) + (v0[2] + v0[3])) + ((v1[0] + v1[1]) + (v1[2] + v1[3]));\n"
        << "  float mean = simd_sum(s) * (1.0f / 256.0f);\n"
        << "  float4 d0 = v0 - mean, d1 = v1 - mean;\n"
@@ -828,10 +842,9 @@ const mx::fast::CustomKernelFunction& GetFusedResLnFwdKernel(
        << "}\n"
        << "if (C == 384u) {\n"
        << "  const uint j0 = lane * 4u, j1 = j0 + 128u, j2 = j0 + 256u;\n"
-       << "  float4 v0 = load_f4(rr + j0) + load_f4(dr + j0);\n"
-       << "  float4 v1 = load_f4(rr + j1) + load_f4(dr + j1);\n"
-       << "  float4 v2 = load_f4(rr + j2) + load_f4(dr + j2);\n"
-       << "  store_v4(ro + j0, v0); store_v4(ro + j1, v1); store_v4(ro + j2, v2);\n"
+       << "  float4 v0 = store_round_v4(ro + j0, load_f4(rr + j0) + load_f4(dr + j0));\n"
+       << "  float4 v1 = store_round_v4(ro + j1, load_f4(rr + j1) + load_f4(dr + j1));\n"
+       << "  float4 v2 = store_round_v4(ro + j2, load_f4(rr + j2) + load_f4(dr + j2));\n"
        << "  float s = ((v0[0] + v0[1]) + (v0[2] + v0[3]))\n"
        << "          + ((v1[0] + v1[1]) + (v1[2] + v1[3]))\n"
        << "          + ((v2[0] + v2[1]) + (v2[2] + v2[3]));\n"
@@ -849,8 +862,8 @@ const mx::fast::CustomKernelFunction& GetFusedResLnFwdKernel(
        << "if (C <= 512u) {\n"
        << "  float4 vx[4]; float s = 0.0f; uint k = 0u;\n"
        << "  for (uint j = lane * 4u; j < C; j += 128u, ++k) {\n"
-       << "    float4 v = load_f4(rr + j) + load_f4(dr + j);\n"
-       << "    store_v4(ro + j, v); vx[k] = v; s += (v[0] + v[1]) + (v[2] + v[3]);\n"
+       << "    float4 v = store_round_v4(ro + j, load_f4(rr + j) + load_f4(dr + j));\n"
+       << "    vx[k] = v; s += (v[0] + v[1]) + (v[2] + v[3]);\n"
        << "  }\n"
        << "  float mean = simd_sum(s) * invC;\n"
        << "  float vs = 0.0f; k = 0u;\n"
@@ -866,8 +879,8 @@ const mx::fast::CustomKernelFunction& GetFusedResLnFwdKernel(
        << "}\n"
        << "float s = 0.0f;\n"
        << "for (uint j = lane * 4u; j < C; j += 128u) {\n"
-       << "  float4 v = load_f4(rr + j) + load_f4(dr + j);\n"
-       << "  store_v4(ro + j, v); s += (v[0] + v[1]) + (v[2] + v[3]);\n"
+       << "  float4 v = store_round_v4(ro + j, load_f4(rr + j) + load_f4(dr + j));\n"
+       << "  s += (v[0] + v[1]) + (v[2] + v[3]);\n"
        << "}\n"
        << "float mean = simd_sum(s) * invC;\n"
        << "float vs = 0.0f;\n"
@@ -892,8 +905,8 @@ const mx::fast::CustomKernelFunction& GetFusedResLnFwdKernel(
        << "if (C <= 512u) {\n"
        << "  float vx[16]; float s = 0.0f; uint k = 0u;\n"
        << "  for (uint j = lane; j < C; j += 32u, ++k) {\n"
-       << "    float v = float(rr[j]) + float(dr[j]);\n"
-       << "    ro[j] = " << Ta << "(v); vx[k] = v; s += v;\n"
+       << "    " << Ta << " q = " << Ta << "(float(rr[j]) + float(dr[j]));\n"
+       << "    ro[j] = q; float v = float(q); vx[k] = v; s += v;\n"
        << "  }\n"
        << "  float mean = simd_sum(s) * invC;\n"
        << "  float vs = 0.0f; k = 0u;\n"
@@ -906,7 +919,7 @@ const mx::fast::CustomKernelFunction& GetFusedResLnFwdKernel(
        << "}\n"
        << "float s = 0.0f;\n"
        << "for (uint j = lane; j < C; j += 32u) {\n"
-       << "  float v = float(rr[j]) + float(dr[j]); ro[j] = " << Ta << "(v); s += v;\n"
+       << "  " << Ta << " q = " << Ta << "(float(rr[j]) + float(dr[j])); ro[j] = q; s += float(q);\n"
        << "}\n"
        << "float mean = simd_sum(s) * invC;\n"
        << "float vs = 0.0f;\n"
@@ -1804,13 +1817,14 @@ std::vector<mx::array> FusedResLnForward(
         gamma_in.dtype() == mx::float32 ? gamma_in : mx::astype(gamma_in, mx::float32), {1, C});
     mx::array bf = mx::reshape(
         beta_in.dtype() == mx::float32 ? beta_in : mx::astype(beta_in, mx::float32), {1, C});
-    mx::array ro = mx::add(rf, df);
-    mx::array mean = mx::mean(ro, /*axis=*/-1, /*keepdims=*/true);
-    mx::array diff = mx::subtract(ro, mean);
+    mx::array ro_sum = mx::add(rf, df);
+    mx::array ro = (ro_sum.dtype() == dt) ? ro_sum : mx::astype(ro_sum, dt);
+    mx::array rof = (ro.dtype() == mx::float32) ? ro : mx::astype(ro, mx::float32);
+    mx::array mean = mx::mean(rof, /*axis=*/-1, /*keepdims=*/true);
+    mx::array diff = mx::subtract(rof, mean);
     mx::array var = mx::mean(mx::multiply(diff, diff), /*axis=*/-1, /*keepdims=*/true);
     mx::array rstd = mx::rsqrt(mx::add(var, mx::reshape(eps_arr, {1, 1})));
     mx::array lo = mx::add(mx::multiply(mx::multiply(diff, rstd), gf), bf);
-    if (ro.dtype() != dt) ro = mx::astype(ro, dt);
     if (lo.dtype() != dt) lo = mx::astype(lo, dt);
     return {mx::reshape(ro, orig_shape), mx::reshape(lo, orig_shape)};
   }
