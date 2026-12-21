@@ -11,9 +11,12 @@
 
 #include "program.h"
 
+#include <cstring>
+
 #include "gdn.h"
 #include "mla.h"
 #include "evo_attention.h"
+#include "evo_post_op.h"
 #include "flash_tri_attn.h"
 #include "haiku_ln.h"
 #include "int8_nax_gemm.h"
@@ -355,6 +358,94 @@ bool Program::step_emit(const Entry& e,
       auto out = Threefry2x32({in(0), in(1), in(2), in(3)});
       env[e.outs[0]] = out[0];
       env[e.outs[1]] = out[1];
+      break;
+    }
+    case kFusedDropResAddFwd: {
+      float drop_rate = 0.0f;
+      if (at.size() >= 1) {
+        uint32_t bits = static_cast<uint32_t>(at[0]);
+        std::memcpy(&drop_rate, &bits, sizeof(float));
+      }
+      int bcast_mode = at.size() >= 2 ? static_cast<int>(at[1]) : 0;
+      bool has_bias = at.size() >= 3 ? (at[2] != 0) : true;
+      auto out = FusedDropResAddForward(
+          {in(0), in(1), in(2), in(3)}, drop_rate, bcast_mode, has_bias);
+      env[e.outs[0]] = out[0];
+      break;
+    }
+    case kFusedDropResAddBwd: {
+      float drop_rate = 0.0f;
+      if (at.size() >= 1) {
+        uint32_t bits = static_cast<uint32_t>(at[0]);
+        std::memcpy(&drop_rate, &bits, sizeof(float));
+      }
+      int bcast_mode = at.size() >= 2 ? static_cast<int>(at[1]) : 0;
+      auto out = FusedDropResAddBackward({in(0), in(1)}, drop_rate, bcast_mode);
+      env[e.outs[0]] = out[0];
+      break;
+    }
+    case kFusedGateDropResAddFwd: {
+      float drop_rate = 0.0f;
+      if (at.size() >= 1) {
+        uint32_t bits = static_cast<uint32_t>(at[0]);
+        std::memcpy(&drop_rate, &bits, sizeof(float));
+      }
+      int bcast_mode = at.size() >= 2 ? static_cast<int>(at[1]) : 0;
+      bool has_bias = at.size() >= 3 ? (at[2] != 0) : true;
+      bool has_gate_bias = at.size() >= 4 ? (at[3] != 0) : true;
+      auto out = FusedGateDropResAddForward(
+          {in(0), in(1), in(2), in(3), in(4), in(5)},
+          drop_rate, bcast_mode, has_bias, has_gate_bias);
+      env[e.outs[0]] = out[0];
+      break;
+    }
+    case kFusedGateDropResAddBwd: {
+      float drop_rate = 0.0f;
+      if (at.size() >= 1) {
+        uint32_t bits = static_cast<uint32_t>(at[0]);
+        std::memcpy(&drop_rate, &bits, sizeof(float));
+      }
+      int bcast_mode = at.size() >= 2 ? static_cast<int>(at[1]) : 0;
+      bool has_bias = at.size() >= 3 ? (at[2] != 0) : true;
+      bool has_gate_bias = at.size() >= 4 ? (at[3] != 0) : true;
+      auto out = FusedGateDropResAddBackward(
+          {in(0), in(1), in(2), in(3), in(4), in(5)},
+          drop_rate, bcast_mode, has_bias, has_gate_bias);
+      env[e.outs[0]] = out[0];
+      env[e.outs[1]] = out[1];
+      break;
+    }
+    case kFusedResLnFwd: {
+      float eps = 1e-5f;
+      if (at.size() >= 1) {
+        uint32_t bits = static_cast<uint32_t>(at[0]);
+        std::memcpy(&eps, &bits, sizeof(float));
+      }
+      auto out = FusedResLnForward({in(0), in(1), in(2), in(3)}, eps);
+      env[e.outs[0]] = out[0];
+      env[e.outs[1]] = out[1];
+      break;
+    }
+    case kFusedResLnBwd: {
+      float eps = 1e-5f;
+      if (at.size() >= 1) {
+        uint32_t bits = static_cast<uint32_t>(at[0]);
+        std::memcpy(&eps, &bits, sizeof(float));
+      }
+      auto out = FusedResLnBackward({in(0), in(1), in(2), in(3)}, eps);
+      env[e.outs[0]] = out[0];
+      break;
+    }
+    case kHaikuLnQuantI8Fwd: {
+      float eps = 1e-5f;
+      if (at.size() >= 1) {
+        uint32_t bits = static_cast<uint32_t>(at[0]);
+        std::memcpy(&eps, &bits, sizeof(float));
+      }
+      auto out = HaikuLnQuantI8Forward({in(0), in(1), in(2)}, eps);
+      env[e.outs[0]] = out[0];
+      env[e.outs[1]] = out[1];
+      env[e.outs[2]] = out[2];
       break;
     }
     case kSdpa: {

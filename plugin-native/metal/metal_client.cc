@@ -499,9 +499,12 @@ __attribute__((visibility("default"))) size_t metaljax_get_peak_memory() {
 //                 TriMul PG4, explicit *_batched_* Flash aliases, arbitrary-rank HaikuLN)
 //   bit 8 (0x100): fbc7 super-kernels (fused TriMul-PG4-LN, NAX PairTransition,
 //                  direct-pack4 QKVG Flash backward)
+//   bit 9 (0x200): fbc7.2 fused Evoformer post-op kernels (drop_res_add,
+//                  gate_drop_res_add, fused_res_ln, haiku_ln_quant_i8)
 constexpr uint32_t kCapFbc6On2Dbias = 0x40u;
 constexpr uint32_t kCapFbc7NativeBatchedFfi = 0x80u;
 constexpr uint32_t kCapFbc7SuperKernels = 0x100u;
+constexpr uint32_t kCapFbc72EvoPostOp = 0x200u;
 
 __attribute__((visibility("default"))) uint32_t metaljax_fbc_kernels_abi() {
   uint32_t caps = 0x1u | 0x4u;
@@ -513,6 +516,9 @@ __attribute__((visibility("default"))) uint32_t metaljax_fbc_kernels_abi() {
   }
   if ((caps & 0x4u) && (caps & 0x10u)) {
     caps |= kCapFbc7SuperKernels;
+  }
+  if (caps & 0x1u) {
+    caps |= kCapFbc72EvoPostOp;
   }
   return caps;
 }

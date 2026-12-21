@@ -29,6 +29,7 @@ cc_library(
         "dtypes.cc",
         "emits.cc",
         "evo_attention.cc",
+        "evo_post_op.cc",
         "flash_tri_attn.cc",
         "gdn.cc",
         "haiku_ln.cc",
@@ -55,6 +56,7 @@ cc_library(
     hdrs = [
         "gdn.h",
         "evo_attention.h",
+        "evo_post_op.h",
         "flash_tri_attn.h",
         "haiku_ln.h",
         "host_callback.h",
