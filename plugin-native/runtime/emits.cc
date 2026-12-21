@@ -370,14 +370,22 @@ bool Program::step_emit(const Entry& e,
     }
     case kInt8NaxLinearPreQuant: {
       bool apply_relu = !at.empty() && at[0] != 0;
+      bool has_bias = at.size() < 2 ? (e.ins.size() >= 4) : (at[1] != 0);
+      std::optional<mx::array> bias =
+          (has_bias && e.ins.size() >= 4) ? std::optional<mx::array>(in(3))
+                                          : std::nullopt;
       env[e.outs[0]] =
-          Int8NaxLinearPreQuantNd(in(0), in(1), in(2), in(3), apply_relu);
+          Int8NaxLinearPreQuantNd(in(0), in(1), in(2), bias, apply_relu);
       break;
     }
     case kInt8NaxLinearI8In: {
       bool apply_relu = !at.empty() && at[0] != 0;
+      bool has_bias = at.size() < 2 ? (e.ins.size() >= 5) : (at[1] != 0);
+      std::optional<mx::array> bias =
+          (has_bias && e.ins.size() >= 5) ? std::optional<mx::array>(in(4))
+                                          : std::nullopt;
       env[e.outs[0]] =
-          Int8NaxGemmNd(in(0), in(1), in(2), in(3), in(4), apply_relu, true);
+          Int8NaxGemmNd(in(0), in(1), in(2), in(3), bias, apply_relu, true);
       break;
     }
     case kInt8NaxBmm: {
@@ -400,8 +408,9 @@ bool Program::step_emit(const Entry& e,
       }
       int bcast_mode = at.size() >= 2 ? static_cast<int>(at[1]) : 0;
       bool has_bias = at.size() >= 3 ? (at[2] != 0) : true;
-      auto out = FusedDropResAddForward(
-          {in(0), in(1), in(2), in(3)}, drop_rate, bcast_mode, has_bias);
+      std::vector<mx::array> xs = {in(0), in(1), in(2), in(3)};
+      if (e.ins.size() >= 5) xs.push_back(in(4));
+      auto out = FusedDropResAddForward(xs, drop_rate, bcast_mode, has_bias);
       env[e.outs[0]] = out[0];
       break;
     }
@@ -412,7 +421,9 @@ bool Program::step_emit(const Entry& e,
         std::memcpy(&drop_rate, &bits, sizeof(float));
       }
       int bcast_mode = at.size() >= 2 ? static_cast<int>(at[1]) : 0;
-      auto out = FusedDropResAddBackward({in(0), in(1)}, drop_rate, bcast_mode);
+      std::vector<mx::array> xs = {in(0), in(1)};
+      if (e.ins.size() >= 3) xs.push_back(in(2));
+      auto out = FusedDropResAddBackward(xs, drop_rate, bcast_mode);
       env[e.outs[0]] = out[0];
       break;
     }
@@ -425,9 +436,10 @@ bool Program::step_emit(const Entry& e,
       int bcast_mode = at.size() >= 2 ? static_cast<int>(at[1]) : 0;
       bool has_bias = at.size() >= 3 ? (at[2] != 0) : true;
       bool has_gate_bias = at.size() >= 4 ? (at[3] != 0) : true;
+      std::vector<mx::array> xs = {in(0), in(1), in(2), in(3), in(4), in(5)};
+      if (e.ins.size() >= 7) xs.push_back(in(6));
       auto out = FusedGateDropResAddForward(
-          {in(0), in(1), in(2), in(3), in(4), in(5)},
-          drop_rate, bcast_mode, has_bias, has_gate_bias);
+          xs, drop_rate, bcast_mode, has_bias, has_gate_bias);
       env[e.outs[0]] = out[0];
       break;
     }
@@ -440,9 +452,10 @@ bool Program::step_emit(const Entry& e,
       int bcast_mode = at.size() >= 2 ? static_cast<int>(at[1]) : 0;
       bool has_bias = at.size() >= 3 ? (at[2] != 0) : true;
       bool has_gate_bias = at.size() >= 4 ? (at[3] != 0) : true;
+      std::vector<mx::array> xs = {in(0), in(1), in(2), in(3), in(4), in(5)};
+      if (e.ins.size() >= 7) xs.push_back(in(6));
       auto out = FusedGateDropResAddBackward(
-          {in(0), in(1), in(2), in(3), in(4), in(5)},
-          drop_rate, bcast_mode, has_bias, has_gate_bias);
+          xs, drop_rate, bcast_mode, has_bias, has_gate_bias);
       env[e.outs[0]] = out[0];
       env[e.outs[1]] = out[1];
       break;
@@ -453,7 +466,9 @@ bool Program::step_emit(const Entry& e,
         uint32_t bits = static_cast<uint32_t>(at[0]);
         std::memcpy(&eps, &bits, sizeof(float));
       }
-      auto out = FusedResLnForward({in(0), in(1), in(2), in(3)}, eps);
+      std::vector<mx::array> xs = {in(0), in(1), in(2), in(3)};
+      if (e.ins.size() >= 5) xs.push_back(in(4));
+      auto out = FusedResLnForward(xs, eps);
       env[e.outs[0]] = out[0];
       env[e.outs[1]] = out[1];
       break;
@@ -464,7 +479,9 @@ bool Program::step_emit(const Entry& e,
         uint32_t bits = static_cast<uint32_t>(at[0]);
         std::memcpy(&eps, &bits, sizeof(float));
       }
-      auto out = FusedResLnBackward({in(0), in(1), in(2), in(3)}, eps);
+      std::vector<mx::array> xs = {in(0), in(1), in(2), in(3)};
+      if (e.ins.size() >= 5) xs.push_back(in(4));
+      auto out = FusedResLnBackward(xs, eps);
       env[e.outs[0]] = out[0];
       break;
     }
@@ -474,7 +491,9 @@ bool Program::step_emit(const Entry& e,
         uint32_t bits = static_cast<uint32_t>(at[0]);
         std::memcpy(&eps, &bits, sizeof(float));
       }
-      auto out = HaikuLnQuantI8Forward({in(0), in(1), in(2)}, eps);
+      std::vector<mx::array> xs = {in(0), in(1), in(2)};
+      if (e.ins.size() >= 4) xs.push_back(in(3));
+      auto out = HaikuLnQuantI8Forward(xs, eps);
       env[e.outs[0]] = out[0];
       env[e.outs[1]] = out[1];
       env[e.outs[2]] = out[2];

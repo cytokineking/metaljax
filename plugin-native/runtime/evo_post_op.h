@@ -22,7 +22,8 @@ namespace metaljax {
 // Inline Threefry2x32-20 matches threefry.cc; drop_rate <= 0.0f skips Threefry completely.
 
 // Forward: y = residual + apply_drop(x + (has_bias ? bias : 0))
-// xs = {residual [..., C], x [..., C], bias [C] (ignored if !has_bias), rng_key [2] or [B, 2] uint32}
+// xs = {residual [..., C], x [..., C], bias [C] (ignored if !has_bias),
+//       rng_key [2] or [B, 2] uint32, optional drop_rate [1] f32}
 // Returns: {y [..., C]}
 std::vector<mlx::core::array> FusedDropResAddForward(
     const std::vector<mlx::core::array>& xs,
@@ -31,7 +32,7 @@ std::vector<mlx::core::array> FusedDropResAddForward(
     bool has_bias);
 
 // Backward: dx = dy * drop_scale (replays exact inline Threefry2x32-20 mask)
-// xs = {dy [..., C], rng_key [2] or [B, 2] uint32}
+// xs = {dy [..., C], rng_key [2] or [B, 2] uint32, optional drop_rate [1] f32}
 // Returns: {dx [..., C]}
 std::vector<mlx::core::array> FusedDropResAddBackward(
     const std::vector<mlx::core::array>& xs,
@@ -42,7 +43,8 @@ std::vector<mlx::core::array> FusedDropResAddBackward(
 //   g = sigmoid(gate + (has_gate_bias ? gate_bias : 0))
 //   h = (x + (has_bias ? bias : 0)) * g
 //   y = residual + apply_drop(h)
-// xs = {residual [..., C], x [..., C], bias [C], gate [..., C], gate_bias [C], rng_key [2] or [B, 2] uint32}
+// xs = {residual [..., C], x [..., C], bias [C], gate [..., C], gate_bias [C],
+//       rng_key [2] or [B, 2] uint32, optional drop_rate [1] f32}
 // Returns: {y [..., C]}
 std::vector<mlx::core::array> FusedGateDropResAddForward(
     const std::vector<mlx::core::array>& xs,
@@ -56,7 +58,8 @@ std::vector<mlx::core::array> FusedGateDropResAddForward(
 //   g = sigmoid(gate + (has_gate_bias ? gate_bias : 0))
 //   dx = dh * g
 //   dgate = dh * (x + (has_bias ? bias : 0)) * g * (1 - g)
-// xs = {dy [..., C], x [..., C], bias [C], gate [..., C], gate_bias [C], rng_key [2] or [B, 2] uint32}
+// xs = {dy [..., C], x [..., C], bias [C], gate [..., C], gate_bias [C],
+//       rng_key [2] or [B, 2] uint32, optional drop_rate [1] f32}
 // Returns: {dx [..., C], dgate [..., C]}
 std::vector<mlx::core::array> FusedGateDropResAddBackward(
     const std::vector<mlx::core::array>& xs,
@@ -68,7 +71,7 @@ std::vector<mlx::core::array> FusedGateDropResAddBackward(
 // Fused residual add + Haiku two-pass FP32 LayerNorm forward:
 //   res_out = residual + delta
 //   ln_out = haiku_ln(res_out, gamma, beta, eps)
-// xs = {residual [..., C], delta [..., C], gamma [C], beta [C]}
+// xs = {residual [..., C], delta [..., C], gamma [C], beta [C], optional eps [1] f32}
 // Returns: {res_out [..., C], ln_out [..., C]}
 std::vector<mlx::core::array> FusedResLnForward(
     const std::vector<mlx::core::array>& xs,
@@ -76,7 +79,7 @@ std::vector<mlx::core::array> FusedResLnForward(
 
 // Fused residual add + Haiku LayerNorm backward (frozen-weight d_in only):
 //   d_in = d_res_out + haiku_ln_bwd_dx(d_ln_out, res_out, gamma, eps)
-// xs = {d_res_out [..., C], d_ln_out [..., C], res_out [..., C], gamma [C]}
+// xs = {d_res_out [..., C], d_ln_out [..., C], res_out [..., C], gamma [C], optional eps [1] f32}
 // Returns: {d_in [..., C]}
 std::vector<mlx::core::array> FusedResLnBackward(
     const std::vector<mlx::core::array>& xs,
@@ -88,7 +91,7 @@ std::vector<mlx::core::array> FusedResLnBackward(
 //   scale = row_bad ? NAN : ((amax > 0) ? (amax / 127.0f) : 1.0f)
 //   x_i8 = row_bad ? 0 : int8(rint(clamp(y_i / scale, -127.0f, 127.0f)))
 //   invalid_flag = uint32[1](any(isnan(row_scale)))
-// xs = {x [..., C], gamma [C], beta [C]}
+// xs = {x [..., C], gamma [C], beta [C], optional eps [1] f32}
 // Returns: {x_i8 [..., C] int8, row_scale [...] fp32, invalid_flag [1] uint32}
 std::vector<mlx::core::array> HaikuLnQuantI8Forward(
     const std::vector<mlx::core::array>& xs,

@@ -105,6 +105,8 @@ NaxV5MmaMode ResolveNaxV5MmaMode() {
   return NaxV5MmaMode::kFast16;
 }
 
+int NaxDqWarps(NaxTileVariant tv, DbMode db_mode);
+
 int ResolveNaxV5DqWarps(NaxTileVariant tv, DbMode db_mode, bool direct_pack4,
                         int B, int N) {
   if (db_mode != DbMode::kSlab) return kBgWarps;

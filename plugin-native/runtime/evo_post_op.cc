@@ -232,6 +232,19 @@ mx::array AsScalar1DF32(float v) {
   return mx::reshape(mx::array(v, mx::float32), {1});
 }
 
+mx::array PrepareScalar1DF32(const mx::array& a, const char* who,
+                             const char* label) {
+  if (a.dtype() != mx::float32) {
+    throw std::invalid_argument(std::string(who) + ": " + label +
+                                " must be float32");
+  }
+  if (a.size() != 1) {
+    throw std::invalid_argument(std::string(who) + ": " + label +
+                                " must have 1 element");
+  }
+  return mx::reshape(mx::contiguous(a), {1});
+}
+
 // Returns {rng_key_2d [K, 2] uint32, batched_key}
 std::pair<mx::array, bool> PrepareRngKey(const mx::array& key_in, int64_t B,
                                          const char* who) {
@@ -251,19 +264,14 @@ std::pair<mx::array, bool> PrepareRngKey(const mx::array& key_in, int64_t B,
 }
 
 // Bit-exact MLX fallback for dropout scale [B, N1, N2, C] fp32 (tiny shapes).
+// Evaluates dynamic drop_arr on-device via mx::where (no host sync).
 mx::array ComputeDropScaleFallback(const DropDims& d, const mx::array& key_2d,
-                                   bool batched_key, float drop_rate,
+                                   bool batched_key, const mx::array& drop_arr,
                                    int bcast_mode) {
   const int B = static_cast<int>(d.B);
   const int N1 = static_cast<int>(d.N1);
   const int N2 = static_cast<int>(d.N2);
   const int C = static_cast<int>(d.C);
-  if (drop_rate <= 0.0f) {
-    return mx::ones({B, N1, N2, C}, mx::float32);
-  }
-  if (drop_rate >= 1.0f) {
-    return mx::zeros({B, N1, N2, C}, mx::float32);
-  }
   const int mN1 = (bcast_mode == 2) ? 1 : N1;
   const int mN2 = (bcast_mode == 1) ? 1 : N2;
   const mx::Shape mask_shape{B, mN1, mN2, C};
@@ -289,10 +297,16 @@ mx::array ComputeDropScaleFallback(const DropDims& d, const mx::array& key_2d,
   mx::array u = mx::multiply(
       mx::astype(mx::right_shift(r0, mx::array(8u, mx::uint32)), mx::float32),
       mx::array(1.0f / 16777216.0f, mx::float32));
-  mx::array keep = mx::greater_equal(u, mx::array(drop_rate, mx::float32));
-  mx::array sc = mx::where(keep,
-                           mx::array(1.0f / (1.0f - drop_rate), mx::float32),
-                           mx::array(0.0f, mx::float32));
+  mx::array zero = mx::array(0.0f, mx::float32);
+  mx::array one = mx::array(1.0f, mx::float32);
+  mx::array dr = mx::reshape(drop_arr, {1, 1, 1, 1});
+  mx::array denom = mx::subtract(one, dr);
+  mx::array safe_denom = mx::where(mx::greater(denom, zero), denom, one);
+  mx::array inv_keep = mx::divide(one, safe_denom);
+  mx::array keep = mx::greater_equal(u, dr);
+  mx::array sc = mx::where(keep, inv_keep, zero);
+  sc = mx::where(mx::less_equal(dr, zero), one, sc);
+  sc = mx::where(mx::greater_equal(dr, one), zero, sc);
   if (bcast_mode != 0) {
     sc = mx::broadcast_to(sc, {B, N1, N2, C});
   }
@@ -346,11 +360,24 @@ void EmitDropPrologue(std::ostringstream& ss, const char* shape_var,
      << "const uint N2 = uint(" << shape_var << "[2]);\n"
      << "const uint C = uint(" << shape_var << "[3]);\n"
      << "const uint tid = thread_position_in_grid.x;\n";
-  if (use_drop) {
+  auto emit_drop_scale = [&](const char* koff_expr, const char* ctr_expr) {
     ss << "const bool key_batched = (uint(rng_key_shape[0]) == B && B > 1u);\n"
        << "const float dr = drop_arr[0];\n"
-       << "const float inv_keep = 1.0f / (1.0f - dr);\n";
-  }
+       << (vec4 ? "float4 sc;\n" : "float sc;\n")
+       << "if (dr <= 0.0f) {\n"
+       << "  sc = " << (vec4 ? "float4(1.0f)" : "1.0f") << ";\n"
+       << "} else if (dr >= 1.0f) {\n"
+       << "  sc = " << (vec4 ? "float4(0.0f)" : "0.0f") << ";\n"
+       << "} else {\n"
+       << "  const float inv_keep = 1.0f / (1.0f - dr);\n"
+       << "  const uint koff = " << koff_expr << ";\n"
+       << "  const uint k0 = rng_key[koff];\n"
+       << "  const uint k1 = rng_key[koff + 1u];\n"
+       << "  const ulong ctr_base = " << ctr_expr << ";\n"
+       << "  sc = " << (vec4 ? "drop_scale_4" : "drop_scale_1")
+       << "(k0, k1, ctr_base, dr, inv_keep);\n"
+       << "}\n";
+  };
   if (bcast_mode == 0) {
     ss << "const uint Cw = " << c_expr << ";\n"
        << "const uint M = B * N1 * N2;\n"
@@ -360,19 +387,10 @@ void EmitDropPrologue(std::ostringstream& ss, const char* shape_var,
        << "const uint col = " << (vec4 ? "(cw << 2)" : "cw") << ";\n"
        << "const ulong off = ulong(row) * ulong(C) + ulong(col);\n";
     if (use_drop) {
-      ss << "const uint n1n2 = N1 * N2;\n"
-         << "const uint b = key_batched ? (row / n1n2) : 0u;\n"
-         << "const uint koff = b * 2u;\n"
-         << "const uint k0 = rng_key[koff];\n"
-         << "const uint k1 = rng_key[koff + 1u];\n"
-         << "const ulong ctr_base = key_batched\n"
-         << "    ? (ulong(row - b * n1n2) * ulong(C) + ulong(col))\n"
-         << "    : off;\n";
-      if (vec4) {
-        ss << "const float4 sc = drop_scale_4(k0, k1, ctr_base, dr, inv_keep);\n";
-      } else {
-        ss << "const float sc = drop_scale_1(k0, k1, ctr_base, dr, inv_keep);\n";
-      }
+      ss << "const uint n1n2 = N1 * N2;\n";
+      emit_drop_scale(
+          "(key_batched ? (row / n1n2) : 0u) * 2u",
+          "key_batched ? (ulong(row - (row / n1n2) * n1n2) * ulong(C) + ulong(col)) : off");
     }
   } else if (bcast_mode == 1) {
     // Mask shape [B, N1, 1, C], shared across axis -2 (N2).
@@ -391,15 +409,9 @@ void EmitDropPrologue(std::ostringstream& ss, const char* shape_var,
        << "const ulong row_stride = ulong(C);\n"
        << "ulong off = ((ulong(b) * ulong(N1) + ulong(i)) * ulong(N2) + ulong(j0)) * row_stride + ulong(col);\n";
     if (use_drop) {
-      ss << "const uint koff = (key_batched ? b : 0u) * 2u;\n"
-         << "const uint k0 = rng_key[koff];\n"
-         << "const uint k1 = rng_key[koff + 1u];\n"
-         << "const ulong ctr_base = (key_batched ? ulong(i) : (ulong(b) * ulong(N1) + ulong(i))) * ulong(C) + ulong(col);\n";
-      if (vec4) {
-        ss << "const float4 sc = drop_scale_4(k0, k1, ctr_base, dr, inv_keep);\n";
-      } else {
-        ss << "const float sc = drop_scale_1(k0, k1, ctr_base, dr, inv_keep);\n";
-      }
+      emit_drop_scale(
+          "(key_batched ? b : 0u) * 2u",
+          "(key_batched ? ulong(i) : (ulong(b) * ulong(N1) + ulong(i))) * ulong(C) + ulong(col)");
     }
   } else {
     // Mask shape [B, 1, N2, C], shared across axis -3 (N1).
@@ -418,15 +430,9 @@ void EmitDropPrologue(std::ostringstream& ss, const char* shape_var,
        << "const ulong i_stride = ulong(N2) * ulong(C);\n"
        << "ulong off = ((ulong(b) * ulong(N1) + ulong(i0)) * ulong(N2) + ulong(j)) * ulong(C) + ulong(col);\n";
     if (use_drop) {
-      ss << "const uint koff = (key_batched ? b : 0u) * 2u;\n"
-         << "const uint k0 = rng_key[koff];\n"
-         << "const uint k1 = rng_key[koff + 1u];\n"
-         << "const ulong ctr_base = (key_batched ? ulong(j) : (ulong(b) * ulong(N2) + ulong(j))) * ulong(C) + ulong(col);\n";
-      if (vec4) {
-        ss << "const float4 sc = drop_scale_4(k0, k1, ctr_base, dr, inv_keep);\n";
-      } else {
-        ss << "const float sc = drop_scale_1(k0, k1, ctr_base, dr, inv_keep);\n";
-      }
+      emit_drop_scale(
+          "(key_batched ? b : 0u) * 2u",
+          "(key_batched ? ulong(j) : (ulong(b) * ulong(N2) + ulong(j))) * ulong(C) + ulong(col)");
     }
   }
 }
@@ -1420,9 +1426,12 @@ std::vector<mx::array> FusedDropResAddForward(
     bool has_bias) {
   constexpr const char* kWho = "FusedDropResAddForward";
   if (xs.size() < 4) {
-    throw std::invalid_argument("FusedDropResAddForward: expected 4 inputs");
+    throw std::invalid_argument("FusedDropResAddForward: expected 4 or 5 inputs");
   }
-  ValidateDropRate(drop_rate, kWho);
+  const bool has_dyn_drop = (xs.size() >= 5);
+  if (!has_dyn_drop) {
+    ValidateDropRate(drop_rate, kWho);
+  }
   const mx::array& res_in = xs[0];
   const mx::array& x_in = xs[1];
   const mx::array& bias_in = xs[2];
@@ -1438,14 +1447,17 @@ std::vector<mx::array> FusedDropResAddForward(
     }
   }
   auto [key_2d, batched_key] = PrepareRngKey(key_in, d.B, kWho);
+  const mx::array drop_arr = has_dyn_drop
+      ? PrepareScalar1DF32(xs[4], kWho, "drop_rate")
+      : AsScalar1DF32(drop_rate);
   const mx::Dtype dt = res_in.dtype();
   if (d.M == 0 || d.C == 0) {
     return {mx::zeros(d.orig_shape, dt)};
   }
-  if (drop_rate >= 1.0f) {
+  if (!has_dyn_drop && drop_rate >= 1.0f) {
     return {res_in};
   }
-  const bool use_drop = (drop_rate > 0.0f);
+  const bool use_drop = has_dyn_drop || (drop_rate > 0.0f);
   const mx::Shape s4{static_cast<int>(d.B), static_cast<int>(d.N1),
                      static_cast<int>(d.N2), static_cast<int>(d.C)};
   mx::array res4 = mx::reshape(AsContigAct(res_in, dt), s4);
@@ -1460,7 +1472,7 @@ std::vector<mx::array> FusedDropResAddForward(
       xv = mx::add(xv, bf);
     }
     if (use_drop) {
-      xv = mx::multiply(xv, ComputeDropScaleFallback(d, key_2d, batched_key, drop_rate, bcast_mode));
+      xv = mx::multiply(xv, ComputeDropScaleFallback(d, key_2d, batched_key, drop_arr, bcast_mode));
     }
     mx::array rf = (res4.dtype() == mx::float32) ? res4 : mx::astype(res4, mx::float32);
     mx::array y = mx::add(rf, xv);
@@ -1475,7 +1487,7 @@ std::vector<mx::array> FusedDropResAddForward(
   if (has_bias) inputs.push_back(AsContigParam(bias_in, static_cast<int>(d.C)));
   if (use_drop) {
     inputs.push_back(key_2d);
-    inputs.push_back(AsScalar1DF32(drop_rate));
+    inputs.push_back(drop_arr);
   }
   const int grid = ComputeGrid1D(ComputeDropWork(d, bcast_mode, vec4), kWho);
   const auto& fn = GetDropResAddFwdKernel(
@@ -1491,19 +1503,25 @@ std::vector<mx::array> FusedDropResAddBackward(
     int bcast_mode) {
   constexpr const char* kWho = "FusedDropResAddBackward";
   if (xs.size() < 2) {
-    throw std::invalid_argument("FusedDropResAddBackward: expected 2 inputs");
+    throw std::invalid_argument("FusedDropResAddBackward: expected 2 or 3 inputs");
   }
-  ValidateDropRate(drop_rate, kWho);
+  const bool has_dyn_drop = (xs.size() >= 3);
+  if (!has_dyn_drop) {
+    ValidateDropRate(drop_rate, kWho);
+  }
   const mx::array& dy_in = xs[0];
   const mx::array& key_in = xs[1];
   CheckFloatDtype(dy_in, kWho, "dy");
   const DropDims d = ParseDropDims(dy_in.shape(), bcast_mode, kWho);
   auto [key_2d, batched_key] = PrepareRngKey(key_in, d.B, kWho);
+  const mx::array drop_arr = has_dyn_drop
+      ? PrepareScalar1DF32(xs[2], kWho, "drop_rate")
+      : AsScalar1DF32(drop_rate);
   const mx::Dtype dt = dy_in.dtype();
-  if (d.M == 0 || d.C == 0 || drop_rate >= 1.0f) {
+  if (d.M == 0 || d.C == 0 || (!has_dyn_drop && drop_rate >= 1.0f)) {
     return {mx::zeros(d.orig_shape, dt)};
   }
-  if (drop_rate <= 0.0f) {
+  if (!has_dyn_drop && drop_rate <= 0.0f) {
     return {dy_in};
   }
   const mx::Shape s4{static_cast<int>(d.B), static_cast<int>(d.N1),
@@ -1513,7 +1531,7 @@ std::vector<mx::array> FusedDropResAddBackward(
   if (d.M < 4 || d.C < 8) {
     mx::array dyf = (dy4.dtype() == mx::float32) ? dy4 : mx::astype(dy4, mx::float32);
     mx::array dx = mx::multiply(
-        dyf, ComputeDropScaleFallback(d, key_2d, batched_key, drop_rate, bcast_mode));
+        dyf, ComputeDropScaleFallback(d, key_2d, batched_key, drop_arr, bcast_mode));
     if (dx.dtype() != dt) dx = mx::astype(dx, dt);
     return {mx::reshape(dx, d.orig_shape)};
   }
@@ -1522,7 +1540,7 @@ std::vector<mx::array> FusedDropResAddBackward(
   const bool vec4 = ((d.C & 3) == 0);
   const int grid = ComputeGrid1D(ComputeDropWork(d, bcast_mode, vec4), kWho);
   const auto& fn = GetDropResAddBwdKernel(act_bf16, bcast_mode, vec4);
-  auto outs = fn({dy4, key_2d, AsScalar1DF32(drop_rate)}, {s4}, {dt},
+  auto outs = fn({dy4, key_2d, drop_arr}, {s4}, {dt},
                  {grid, 1, 1}, {kTgSize, 1, 1}, {}, std::nullopt, false, {});
   return {mx::reshape(outs[0], d.orig_shape)};
 }
@@ -1535,9 +1553,12 @@ std::vector<mx::array> FusedGateDropResAddForward(
     bool has_gate_bias) {
   constexpr const char* kWho = "FusedGateDropResAddForward";
   if (xs.size() < 6) {
-    throw std::invalid_argument("FusedGateDropResAddForward: expected 6 inputs");
+    throw std::invalid_argument("FusedGateDropResAddForward: expected 6 or 7 inputs");
   }
-  ValidateDropRate(drop_rate, kWho);
+  const bool has_dyn_drop = (xs.size() >= 7);
+  if (!has_dyn_drop) {
+    ValidateDropRate(drop_rate, kWho);
+  }
   const mx::array& res_in = xs[0];
   const mx::array& x_in = xs[1];
   const mx::array& bias_in = xs[2];
@@ -1563,14 +1584,17 @@ std::vector<mx::array> FusedGateDropResAddForward(
     }
   }
   auto [key_2d, batched_key] = PrepareRngKey(key_in, d.B, kWho);
+  const mx::array drop_arr = has_dyn_drop
+      ? PrepareScalar1DF32(xs[6], kWho, "drop_rate")
+      : AsScalar1DF32(drop_rate);
   const mx::Dtype dt = res_in.dtype();
   if (d.M == 0 || d.C == 0) {
     return {mx::zeros(d.orig_shape, dt)};
   }
-  if (drop_rate >= 1.0f) {
+  if (!has_dyn_drop && drop_rate >= 1.0f) {
     return {res_in};
   }
-  const bool use_drop = (drop_rate > 0.0f);
+  const bool use_drop = has_dyn_drop || (drop_rate > 0.0f);
   const mx::Shape s4{static_cast<int>(d.B), static_cast<int>(d.N1),
                      static_cast<int>(d.N2), static_cast<int>(d.C)};
   mx::array res4 = mx::reshape(AsContigAct(res_in, dt), s4);
@@ -1594,7 +1618,7 @@ std::vector<mx::array> FusedGateDropResAddForward(
     }
     mx::array hv = mx::multiply(xv, SigmoidFallbackF32(gv));
     if (use_drop) {
-      hv = mx::multiply(hv, ComputeDropScaleFallback(d, key_2d, batched_key, drop_rate, bcast_mode));
+      hv = mx::multiply(hv, ComputeDropScaleFallback(d, key_2d, batched_key, drop_arr, bcast_mode));
     }
     mx::array rf = (res4.dtype() == mx::float32) ? res4 : mx::astype(res4, mx::float32);
     mx::array y = mx::add(rf, hv);
@@ -1612,7 +1636,7 @@ std::vector<mx::array> FusedGateDropResAddForward(
   if (has_gate_bias) inputs.push_back(AsContigParam(gbias_in, static_cast<int>(d.C)));
   if (use_drop) {
     inputs.push_back(key_2d);
-    inputs.push_back(AsScalar1DF32(drop_rate));
+    inputs.push_back(drop_arr);
   }
   const int grid = ComputeGrid1D(ComputeDropWork(d, bcast_mode, vec4), kWho);
   const auto& fn = GetGateDropResAddFwdKernel(
@@ -1631,9 +1655,12 @@ std::vector<mx::array> FusedGateDropResAddBackward(
     bool has_gate_bias) {
   constexpr const char* kWho = "FusedGateDropResAddBackward";
   if (xs.size() < 6) {
-    throw std::invalid_argument("FusedGateDropResAddBackward: expected 6 inputs");
+    throw std::invalid_argument("FusedGateDropResAddBackward: expected 6 or 7 inputs");
   }
-  ValidateDropRate(drop_rate, kWho);
+  const bool has_dyn_drop = (xs.size() >= 7);
+  if (!has_dyn_drop) {
+    ValidateDropRate(drop_rate, kWho);
+  }
   const mx::array& dy_in = xs[0];
   const mx::array& x_in = xs[1];
   const mx::array& bias_in = xs[2];
@@ -1659,11 +1686,14 @@ std::vector<mx::array> FusedGateDropResAddBackward(
     }
   }
   auto [key_2d, batched_key] = PrepareRngKey(key_in, d.B, kWho);
+  const mx::array drop_arr = has_dyn_drop
+      ? PrepareScalar1DF32(xs[6], kWho, "drop_rate")
+      : AsScalar1DF32(drop_rate);
   const mx::Dtype dt = dy_in.dtype();
-  if (d.M == 0 || d.C == 0 || drop_rate >= 1.0f) {
+  if (d.M == 0 || d.C == 0 || (!has_dyn_drop && drop_rate >= 1.0f)) {
     return {mx::zeros(d.orig_shape, dt), mx::zeros(d.orig_shape, dt)};
   }
-  const bool use_drop = (drop_rate > 0.0f);
+  const bool use_drop = has_dyn_drop || (drop_rate > 0.0f);
   const mx::Shape s4{static_cast<int>(d.B), static_cast<int>(d.N1),
                      static_cast<int>(d.N2), static_cast<int>(d.C)};
   mx::array dy4 = mx::reshape(AsContigAct(dy_in, dt), s4);
@@ -1673,7 +1703,7 @@ std::vector<mx::array> FusedGateDropResAddBackward(
   if (d.M < 4 || d.C < 8) {
     mx::array dh = (dy4.dtype() == mx::float32) ? dy4 : mx::astype(dy4, mx::float32);
     if (use_drop) {
-      dh = mx::multiply(dh, ComputeDropScaleFallback(d, key_2d, batched_key, drop_rate, bcast_mode));
+      dh = mx::multiply(dh, ComputeDropScaleFallback(d, key_2d, batched_key, drop_arr, bcast_mode));
     }
     mx::array xv = (x4.dtype() == mx::float32) ? x4 : mx::astype(x4, mx::float32);
     mx::array gv = (g4.dtype() == mx::float32) ? g4 : mx::astype(g4, mx::float32);
@@ -1708,7 +1738,7 @@ std::vector<mx::array> FusedGateDropResAddBackward(
   if (has_gate_bias) inputs.push_back(AsContigParam(gbias_in, static_cast<int>(d.C)));
   if (use_drop) {
     inputs.push_back(key_2d);
-    inputs.push_back(AsScalar1DF32(drop_rate));
+    inputs.push_back(drop_arr);
   }
   const int grid = ComputeGrid1D(ComputeDropWork(d, bcast_mode, vec4), kWho);
   const auto& fn = GetGateDropResAddBwdKernel(
@@ -1724,12 +1754,15 @@ std::vector<mx::array> FusedResLnForward(
     float eps) {
   constexpr const char* kWho = "FusedResLnForward";
   if (xs.size() < 4) {
-    throw std::invalid_argument("FusedResLnForward: expected 4 inputs");
+    throw std::invalid_argument("FusedResLnForward: expected 4 or 5 inputs");
   }
   const mx::array& res_in = xs[0];
   const mx::array& delta_in = xs[1];
   const mx::array& gamma_in = xs[2];
   const mx::array& beta_in = xs[3];
+  const mx::array eps_arr = (xs.size() >= 5)
+      ? PrepareScalar1DF32(xs[4], kWho, "eps")
+      : AsScalar1DF32(eps);
   const mx::Shape orig_shape = res_in.shape();
   if (orig_shape.empty()) {
     throw std::invalid_argument("FusedResLnForward: input must have rank >= 1");
@@ -1767,7 +1800,7 @@ std::vector<mx::array> FusedResLnForward(
     mx::array mean = mx::mean(ro, /*axis=*/-1, /*keepdims=*/true);
     mx::array diff = mx::subtract(ro, mean);
     mx::array var = mx::mean(mx::multiply(diff, diff), /*axis=*/-1, /*keepdims=*/true);
-    mx::array rstd = mx::rsqrt(mx::add(var, mx::array(eps, mx::float32)));
+    mx::array rstd = mx::rsqrt(mx::add(var, mx::reshape(eps_arr, {1, 1})));
     mx::array lo = mx::add(mx::multiply(mx::multiply(diff, rstd), gf), bf);
     if (ro.dtype() != dt) ro = mx::astype(ro, dt);
     if (lo.dtype() != dt) lo = mx::astype(lo, dt);
@@ -1787,7 +1820,7 @@ std::vector<mx::array> FusedResLnForward(
   const mx::Shape s2d{static_cast<int>(M), C};
   std::vector<mx::array> outs;
   if (wide) {
-    outs = fn({res2d, del2d, gamma, beta, AsScalar1DF32(eps)},
+    outs = fn({res2d, del2d, gamma, beta, eps_arr},
               {s2d, s2d}, {dt, dt},
               {static_cast<int>(M) * 128, 1, 1}, {128, 1, 1},
               {}, std::nullopt, false, {});
@@ -1795,7 +1828,7 @@ std::vector<mx::array> FusedResLnForward(
     const int warps = (vec4 && M <= 1024) ? 1 : 4;
     const int tgs = static_cast<int>((M + warps - 1) / warps);
     const int tg_threads = warps * 32;
-    outs = fn({res2d, del2d, gamma, beta, AsScalar1DF32(eps)},
+    outs = fn({res2d, del2d, gamma, beta, eps_arr},
               {s2d, s2d}, {dt, dt},
               {tgs * tg_threads, 1, 1}, {tg_threads, 1, 1},
               {}, std::nullopt, false, {});
@@ -1808,12 +1841,15 @@ std::vector<mx::array> FusedResLnBackward(
     float eps) {
   constexpr const char* kWho = "FusedResLnBackward";
   if (xs.size() < 4) {
-    throw std::invalid_argument("FusedResLnBackward: expected 4 inputs");
+    throw std::invalid_argument("FusedResLnBackward: expected 4 or 5 inputs");
   }
   const mx::array& dro_in = xs[0];
   const mx::array& dlo_in = xs[1];
   const mx::array& ro_in = xs[2];
   const mx::array& gamma_in = xs[3];
+  const mx::array eps_arr = (xs.size() >= 5)
+      ? PrepareScalar1DF32(xs[4], kWho, "eps")
+      : AsScalar1DF32(eps);
   const mx::Shape orig_shape = dro_in.shape();
   if (orig_shape.empty()) {
     throw std::invalid_argument("FusedResLnBackward: input must have rank >= 1");
@@ -1850,7 +1886,7 @@ std::vector<mx::array> FusedResLnBackward(
     mx::array mean = mx::mean(rof, /*axis=*/-1, /*keepdims=*/true);
     mx::array diff = mx::subtract(rof, mean);
     mx::array var = mx::mean(mx::multiply(diff, diff), /*axis=*/-1, /*keepdims=*/true);
-    mx::array rstd = mx::rsqrt(mx::add(var, mx::array(eps, mx::float32)));
+    mx::array rstd = mx::rsqrt(mx::add(var, mx::reshape(eps_arr, {1, 1})));
     mx::array xhat = mx::multiply(diff, rstd);
     mx::array gs = mx::multiply(dlof, gf);
     mx::array c1 = mx::mean(gs, /*axis=*/-1, /*keepdims=*/true);
@@ -1871,7 +1907,7 @@ std::vector<mx::array> FusedResLnBackward(
   const mx::Shape s2d{static_cast<int>(M), C};
   std::vector<mx::array> outs;
   if (wide) {
-    outs = fn({dro2d, dlo2d, ro2d, gamma, AsScalar1DF32(eps)},
+    outs = fn({dro2d, dlo2d, ro2d, gamma, eps_arr},
               {s2d}, {dt},
               {static_cast<int>(M) * 128, 1, 1}, {128, 1, 1},
               {}, std::nullopt, false, {});
@@ -1879,7 +1915,7 @@ std::vector<mx::array> FusedResLnBackward(
     const int warps = (vec4 && M <= 1024) ? 1 : 4;
     const int tgs = static_cast<int>((M + warps - 1) / warps);
     const int tg_threads = warps * 32;
-    outs = fn({dro2d, dlo2d, ro2d, gamma, AsScalar1DF32(eps)},
+    outs = fn({dro2d, dlo2d, ro2d, gamma, eps_arr},
               {s2d}, {dt},
               {tgs * tg_threads, 1, 1}, {tg_threads, 1, 1},
               {}, std::nullopt, false, {});
@@ -1892,11 +1928,14 @@ std::vector<mx::array> HaikuLnQuantI8Forward(
     float eps) {
   constexpr const char* kWho = "HaikuLnQuantI8Forward";
   if (xs.size() < 3) {
-    throw std::invalid_argument("HaikuLnQuantI8Forward: expected 3 inputs");
+    throw std::invalid_argument("HaikuLnQuantI8Forward: expected 3 or 4 inputs");
   }
   const mx::array& x_in = xs[0];
   const mx::array& gamma_in = xs[1];
   const mx::array& beta_in = xs[2];
+  const mx::array eps_arr = (xs.size() >= 4)
+      ? PrepareScalar1DF32(xs[3], kWho, "eps")
+      : AsScalar1DF32(eps);
   const mx::Shape orig_shape = x_in.shape();
   if (orig_shape.empty()) {
     throw std::invalid_argument("HaikuLnQuantI8Forward: input must have rank >= 1");
@@ -1941,7 +1980,7 @@ std::vector<mx::array> HaikuLnQuantI8Forward(
     mx::array mean = mx::mean(xf, /*axis=*/-1, /*keepdims=*/true);
     mx::array diff = mx::subtract(xf, mean);
     mx::array var = mx::mean(mx::multiply(diff, diff), /*axis=*/-1, /*keepdims=*/true);
-    mx::array rstd = mx::rsqrt(mx::add(var, mx::array(eps, mx::float32)));
+    mx::array rstd = mx::rsqrt(mx::add(var, mx::reshape(eps_arr, {1, 1})));
     mx::array y = mx::add(mx::multiply(mx::multiply(diff, rstd), gf), bf);
     mx::array row_finite = mx::logical_and(
         mx::isfinite(mean),
@@ -1983,7 +2022,7 @@ std::vector<mx::array> HaikuLnQuantI8Forward(
   const auto& fn = GetHaikuLnQuantI8Kernel(act_bf16, param_bf16, vec4, wide);
   std::vector<mx::array> outs;
   if (wide) {
-    outs = fn({x2d, gamma, beta, AsScalar1DF32(eps)},
+    outs = fn({x2d, gamma, beta, eps_arr},
               {{static_cast<int>(M), C}, {static_cast<int>(M)}},
               {mx::int8, mx::float32},
               {static_cast<int>(M) * 128, 1, 1}, {128, 1, 1},
@@ -1992,7 +2031,7 @@ std::vector<mx::array> HaikuLnQuantI8Forward(
     const int warps = (vec4 && M <= 1024) ? 1 : 4;
     const int tgs = static_cast<int>((M + warps - 1) / warps);
     const int tg_threads = warps * 32;
-    outs = fn({x2d, gamma, beta, AsScalar1DF32(eps)},
+    outs = fn({x2d, gamma, beta, eps_arr},
               {{static_cast<int>(M), C}, {static_cast<int>(M)}},
               {mx::int8, mx::float32},
               {tgs * tg_threads, 1, 1}, {tg_threads, 1, 1},
