@@ -13,7 +13,13 @@
 //   single combined dq+dkv launch writing dQKVG slots {0,3} and {1,2} directly,
 //   eliminating GetPack4Kernel() and separate dQ/dK/dV buffers.
 // - Outer-batched T >= 1 entrypoints (FlashTriAttn*Batched*) with independent
-//   mask[t], bias[t], gb[t], and dBslab[t,S,H,N,N] -> dBias[t,H,N,N] per trajectory.
+//   mask[t], bias[t], gb[t], and dBslab[t,S,H,N,N] -> dBias[t,H,N,N] per trajectory
+//   (METALJAX_FLASH_BATCHED_INTERLEAVE=0 default; =1 enables T-interleaving).
+// - Wave 5 M5 NAX D=32 path (METALJAX_FLASH_V5_NAX=1 default; =0 reverts to fbc7.1;
+//   METALJAX_FLASH_V5_MMA=fast16|tensor32, METALJAX_FLASH_V5_DQ_WARPS=auto|4|8):
+//   log2-domain online softmax + fast::exp2 sigmoid, mode::multiply / single-call
+//   K=32 matmul2d, prefetched bf16x4 bias/mask, fused drow prologue in dq_on2,
+//   vectorized bf16x4 drow for direct-pack4, dq w8 for large N, and TG-staged L/D/Q/G in dkv.
 // - Supports D in {16, 32}, separate Q/K/V and fused QKVG + Sigmoid-Gate,
 //   exact separate {row_m (natural units), inv_row_sum} normalizer L[...,H,N,2].
 #include "flash_tri_attn.h"
@@ -86,7 +92,34 @@ DbMode ResolveDbMode() {
 }
 
 bool BatchedInterleaveEnabled() {
-  return EnvFlagDefault("METALJAX_FLASH_BATCHED_INTERLEAVE", true);
+  return EnvFlagDefault("METALJAX_FLASH_BATCHED_INTERLEAVE", false);
+}
+
+enum class NaxV5MmaMode { kFast16, kTensor32 };
+
+NaxV5MmaMode ResolveNaxV5MmaMode() {
+  const std::string v = LowerEnv("METALJAX_FLASH_V5_MMA");
+  if (v == "tensor32" || v == "k32" || v == "t32") {
+    return NaxV5MmaMode::kTensor32;
+  }
+  return NaxV5MmaMode::kFast16;
+}
+
+int ResolveNaxV5DqWarps(NaxTileVariant tv, DbMode db_mode, bool direct_pack4,
+                        int B, int N) {
+  if (db_mode != DbMode::kSlab) return kBgWarps;
+  const std::string w = LowerEnv("METALJAX_FLASH_V5_DQ_WARPS");
+  if (w == "4") return 4;
+  if (w == "8") return 8;
+  // Honor explicit TILE_VARIANT override when set.
+  if (!LowerEnv("METALJAX_FLASH_TILE_VARIANT").empty()) {
+    return NaxDqWarps(tv, db_mode);
+  }
+  // Auto: 8 warps halves dBslab RMW traffic and bias reads for large non-direct-pack4 backward.
+  if (!direct_pack4 && N >= 256 && B >= 32) {
+    return 8;
+  }
+  return kBgWarps;
 }
 
 int ParseSlabOverride(const std::string& raw, int nbg) {
@@ -1567,6 +1600,2120 @@ std::string MakeNaxDirectPack4Body(int D, bool db_o_n2, int bg_warps, bool dbuf,
 }
 
 // ============================================================================
+// Wave 5 M5 NAX D=32 Kernels (METALJAX_FLASH_V5_NAX=1 default; =0 -> fbc7.1)
+// ============================================================================
+// Two selectable MMA backends via METALJAX_FLASH_V5_MMA=fast16|tensor32:
+// - fast16 (default): verified nax_coord register layout, mode::multiply on
+//   first K-half (eliminating zero-init + ct_c copy-in), log2-domain online
+//   softmax + fast::exp2 sigmoid, prefetched bf16x4 bias/mask (no float[4]
+//   unpacking), fused drow prologue in dq_on2, vectorized bf16x4 drow, dq w8
+//   for large N, and double-buffered TG-staged L/D in standalone dkv.
+// - tensor32: zero-layout-assumption Metal 4 MPP matmul2d_descriptor(16, 32, 32)
+//   directly on metal::tensor device/threadgroup views with reduce_rows and
+//   get_multidimensional_index (single K=32 matmul2d call per dot product).
+
+const std::string kNaxV5Header = R"MSL(
+#include <metal_stdlib>
+#include <metal_simdgroup>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+
+using bf16 = bfloat16_t;
+using bf16x2 = vec<bf16, 2>;
+using bf16x4 = vec<bf16, 4>;
+using frag_f32 = vec<float, 8>;
+using frag_bf16 = vec<bf16, 8>;
+using mat_dev_bf16 = metal::tensor<device bfloat, metal::dextents<int, 2>, metal::tensor_inline>;
+using mat_tg_bf16 = metal::tensor<threadgroup bfloat, metal::dextents<int, 2>, metal::tensor_inline>;
+
+constant float kLog2E = 1.4426950408889634f;
+constant float kLn2 = 0.6931471805599453f;
+constant float kLoNat = -1.0e8f;
+constant float kHiNat = 1.0e8f;
+constant float kLoL2 = -1.0e8f * 1.4426950408889634f;
+constant float kHiL2 = 1.0e8f * 1.4426950408889634f;
+
+inline float fast_sigmoid(float x) {
+  return 1.0f / (1.0f + fast::exp2(-x * kLog2E));
+}
+
+inline float to_lm_l2(float lm) {
+  return (lm <= kLoNat) ? kLoL2 : ((lm >= kHiNat) ? kHiL2 : (lm * kLog2E));
+}
+
+inline float from_lm_l2(float lm_l2) {
+  return (lm_l2 <= kLoL2) ? kLoNat : ((lm_l2 >= kHiL2) ? kHiNat : (lm_l2 * kLn2));
+}
+
+inline short2 nax_coord(ushort lane) {
+  short qid = lane >> 2;
+  short fm = ((qid & 4) | ((lane >> 1) & 3));
+  short fn = ((qid & 2) | (lane & 1)) * 4;
+  return short2(fn, fm);
+}
+
+inline void load_frag_vec(thread frag_bf16& dst, const device bf16* src,
+                          int row_off, int col_off, int ld, short2 sc) {
+  const bf16x4 v0 = *(const device bf16x4*)(src + long(row_off + sc.y) * ld + col_off + sc.x);
+  const bf16x4 v1 = *(const device bf16x4*)(src + long(row_off + sc.y + 8) * ld + col_off + sc.x);
+  dst[0] = v0[0]; dst[1] = v0[1]; dst[2] = v0[2]; dst[3] = v0[3];
+  dst[4] = v1[0]; dst[5] = v1[1]; dst[6] = v1[2]; dst[7] = v1[3];
+}
+
+inline void load_frag_rows(thread frag_bf16& dst, const device bf16* src,
+                           int row_off, int col_off, int max_rows, int ld, short2 sc) {
+  int r0 = row_off + sc.y, r1 = r0 + 8;
+  bf16x4 v0 = (r0 < max_rows) ? *(const device bf16x4*)(src + long(r0) * ld + col_off + sc.x) : bf16x4(bf16(0.0f));
+  bf16x4 v1 = (r1 < max_rows) ? *(const device bf16x4*)(src + long(r1) * ld + col_off + sc.x) : bf16x4(bf16(0.0f));
+  dst[0] = v0[0]; dst[1] = v0[1]; dst[2] = v0[2]; dst[3] = v0[3];
+  dst[4] = v1[0]; dst[5] = v1[1]; dst[6] = v1[2]; dst[7] = v1[3];
+}
+
+inline void store_frag_rows(const thread frag_f32& src, device bf16* dst,
+                            int row_off, int col_off, int max_rows, int ld, short2 sc) {
+  int r0 = row_off + sc.y, r1 = r0 + 8;
+  if (r0 < max_rows) {
+    *(device bf16x4*)(dst + long(r0) * ld + col_off + sc.x) =
+        bf16x4(bf16(src[0]), bf16(src[1]), bf16(src[2]), bf16(src[3]));
+  }
+  if (r1 < max_rows) {
+    *(device bf16x4*)(dst + long(r1) * ld + col_off + sc.x) =
+        bf16x4(bf16(src[4]), bf16(src[5]), bf16(src[6]), bf16(src[7]));
+  }
+}
+
+inline void store_frag_bf16_rows(const thread frag_bf16& src, device bf16* dst,
+                                 int row_off, int col_off, int max_rows, int ld, short2 sc) {
+  int r0 = row_off + sc.y, r1 = r0 + 8;
+  if (r0 < max_rows) {
+    *(device bf16x4*)(dst + long(r0) * ld + col_off + sc.x) =
+        bf16x4(src[0], src[1], src[2], src[3]);
+  }
+  if (r1 < max_rows) {
+    *(device bf16x4*)(dst + long(r1) * ld + col_off + sc.x) =
+        bf16x4(src[4], src[5], src[6], src[7]);
+  }
+}
+
+inline void copy_tile_bf16_rows(const device bf16* src, device bf16* dst,
+                                int row_off, int col_off, int max_rows,
+                                int src_ld, int dst_ld, short2 sc) {
+  int r0 = row_off + sc.y, r1 = r0 + 8;
+  if (r0 < max_rows) {
+    *(device bf16x4*)(dst + long(r0) * dst_ld + col_off + sc.x) =
+        *(const device bf16x4*)(src + long(r0) * src_ld + col_off + sc.x);
+  }
+  if (r1 < max_rows) {
+    *(device bf16x4*)(dst + long(r1) * dst_ld + col_off + sc.x) =
+        *(const device bf16x4*)(src + long(r1) * src_ld + col_off + sc.x);
+  }
+}
+
+template <bool trans_b>
+inline void nax_mma_16x32x16_mul(
+    thread frag_f32& c0, thread frag_f32& c1,
+    const thread frag_bf16& a,
+    const thread frag_bf16& b0, const thread frag_bf16& b1) {
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+      16, 32, 16, false, trans_b, true,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+  auto ct_a = op.template get_left_input_cooperative_tensor<bf16, bf16, float>();
+  auto ct_b = op.template get_right_input_cooperative_tensor<bf16, bf16, float>();
+  auto ct_c = op.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), float>();
+  for (short i = 0; i < 8; ++i) ct_a[i] = a[i];
+  for (short i = 0; i < 8; ++i) { ct_b[i] = b0[i]; ct_b[8 + i] = b1[i]; }
+  op.run(ct_a, ct_b, ct_c);
+  for (short i = 0; i < 8; ++i) { c0[i] = ct_c[i]; c1[i] = ct_c[8 + i]; }
+}
+
+template <bool trans_b>
+inline void nax_mma_16x32x16(
+    thread frag_f32& c0, thread frag_f32& c1,
+    const thread frag_bf16& a,
+    const thread frag_bf16& b0, const thread frag_bf16& b1) {
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+      16, 32, 16, false, trans_b, true,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+  auto ct_a = op.template get_left_input_cooperative_tensor<bf16, bf16, float>();
+  auto ct_b = op.template get_right_input_cooperative_tensor<bf16, bf16, float>();
+  auto ct_c = op.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), float>();
+  for (short i = 0; i < 8; ++i) ct_a[i] = a[i];
+  for (short i = 0; i < 8; ++i) { ct_b[i] = b0[i]; ct_b[8 + i] = b1[i]; }
+  for (short i = 0; i < 8; ++i) { ct_c[i] = c0[i]; ct_c[8 + i] = c1[i]; }
+  op.run(ct_a, ct_b, ct_c);
+  for (short i = 0; i < 8; ++i) { c0[i] = ct_c[i]; c1[i] = ct_c[8 + i]; }
+}
+
+inline void row_max_reduce(const thread frag_f32& f0, const thread frag_f32& f1, thread float m[2]) {
+  for (short i = 0; i < 2; ++i) {
+    float v0 = max(max(f0[i * 4 + 0], f0[i * 4 + 1]), max(f0[i * 4 + 2], f0[i * 4 + 3]));
+    float v1 = max(max(f1[i * 4 + 0], f1[i * 4 + 1]), max(f1[i * 4 + 2], f1[i * 4 + 3]));
+    float v = max(v0, v1);
+    v = max(v, simd_shuffle_xor(v, ushort(1)));
+    v = max(v, simd_shuffle_xor(v, ushort(8)));
+    m[i] = max(m[i], v);
+  }
+}
+)MSL";
+
+// Vectorized bf16x4 drow kernel for Wave 5 (used when direct_pack4 keeps a
+// separate drow launch, e.g. N <= 320): 8 threads/row (4 rows/warp, 32 rows/TG)
+// for D=32, 4 threads/row (8 rows/warp, 64 rows/TG) for D=16, fast::exp2 sigmoid.
+std::string MakeBwdDrowV5Body(int D, bool qkvg, bool batched) {
+  const int threads_per_row = D / 4;   // 8 for D=32, 4 for D=16
+  const int rows_per_warp = 32 / threads_per_row;
+  const int rows_per_tg = 8 * rows_per_warp;  // 256 threads/TG
+  std::ostringstream ss;
+  if (!qkvg) {
+    if (batched) {
+      ss << "const uint T = uint(G_shape[0]), B = uint(G_shape[1]), N = uint(G_shape[2]), H = uint(G_shape[3]);\n"
+         << "const uint total = T * B * N * H;\n";
+    } else {
+      ss << "const uint B = uint(G_shape[0]), N = uint(G_shape[1]), H = uint(G_shape[2]);\n"
+         << "const uint total = B * N * H;\n";
+    }
+  } else {
+    if (batched) {
+      ss << "const uint T = uint(G_out_shape[0]), B = uint(G_out_shape[1]), N = uint(G_out_shape[2]), H = uint(G_out_shape[3]);\n"
+         << "const uint total = T * B * N * H;\n";
+    } else {
+      ss << "const uint B = uint(G_out_shape[0]), N = uint(G_out_shape[1]), H = uint(G_out_shape[2]);\n"
+         << "const uint total = B * N * H;\n";
+    }
+  }
+  ss << "const uint lane = thread_index_in_simdgroup;\n"
+     << "const uint sub_id = lane / " << threads_per_row << "u;\n"
+     << "const uint sub_lane = lane & " << (threads_per_row - 1) << "u;\n"
+     << "const uint idx = threadgroup_position_in_grid.x * " << rows_per_tg
+     << "u + simdgroup_index_in_threadgroup * " << rows_per_warp << "u + sub_id;\n"
+     << "const bool active = (idx < total);\n"
+     << "float v = 0.0f;\n"
+     << "const uint d4 = sub_lane * 4u;\n"
+     << "uint h = 0u, bn = 0u, n = 0u, tb = 0u;\n"
+     << "if (active) {\n"
+     << "  h = idx % H; bn = idx / H;\n"
+     << "  n = bn % N; tb = bn / N;\n"
+     << "  const long off = long(idx) * " << D << " + long(d4);\n";
+  if (!qkvg) {
+    ss << "  const bf16x4 gv = *(const device bf16x4*)(G + off);\n"
+       << "  const bf16x4 yv = *(const device bf16x4*)(Y + off);\n"
+       << "  v = (float(gv[0]) * float(yv[0]) + float(gv[1]) * float(yv[1])) +\n"
+       << "      (float(gv[2]) * float(yv[2]) + float(gv[3]) * float(yv[3]));\n";
+  } else {
+    ss << "  const long hd = long(H) * " << D << ";\n"
+       << "  const long g_off = long(bn) * 4 * hd + 3 * hd + long(h) * " << D << " + long(d4);\n";
+    if (batched) {
+      ss << "  const uint gt = (gb_shape[0] == 1) ? 0u : (tb / B);\n"
+         << "  const long gb_off = (long(gt) * long(H) + long(h)) * " << D << " + long(d4);\n";
+    } else {
+      ss << "  const long gb_off = long(h) * " << D << " + long(d4);\n";
+    }
+    ss << "  const bf16x4 go = *(const device bf16x4*)(G_out + off);\n"
+       << "  const bf16x4 yg = *(const device bf16x4*)(Y_gated + off);\n"
+       << "  const bf16x4 gt_v = *(const device bf16x4*)(QKVG + g_off);\n"
+       << "  const bf16x4 gb_v = *(const device bf16x4*)(gb + gb_off);\n"
+       << "  bf16x4 ga_out, dg_out;\n"
+       << "  #pragma unroll\n"
+       << "  for (short j = 0; j < 4; ++j) {\n"
+       << "    float gof = float(go[j]);\n"
+       << "    float pv = gof * float(yg[j]);\n"
+       << "    float sg = fast_sigmoid(float(gt_v[j]) + float(gb_v[j]));\n"
+       << "    v += pv;\n"
+       << "    ga_out[j] = bf16(gof * sg);\n"
+       << "    dg_out[j] = bf16(pv * (1.0f - sg));\n"
+       << "  }\n"
+       << "  *(device bf16x4*)(G_attn + off) = ga_out;\n"
+       << "  *(device bf16x4*)(dGate + off) = dg_out;\n";
+  }
+  ss << "}\n";
+  // Sub-warp XOR reduction never crosses rows (threads_per_row is a power of 2).
+  for (int mask = threads_per_row / 2; mask >= 1; mask >>= 1) {
+    ss << "v += simd_shuffle_xor(v, ushort(" << mask << "));\n";
+  }
+  ss << "if (active && sub_lane == 0u) {\n"
+     << "  D[(long(tb) * long(H) + long(h)) * long(N) + long(n)] = v;\n"
+     << "}\n";
+  return ss.str();
+}
+
+// Helper for emitting fused drow prologue inside D=32 dq_on2 fast16 (nax_coord layout).
+// Computes d_row[2] (and for qkvg: writes G_attn, dGate and overwrites gf0/gf1 with bf16(G_attn)).
+void EmitFusedDrowPrologueFast16(std::ostringstream& ss, bool qkvg) {
+  if (!qkvg) {
+    ss << "    frag_bf16 yf0, yf1;\n"
+       << "    if (q_full) {\n"
+       << "      load_frag_vec(yf0, Yp, q0, 0, hd, sc); load_frag_vec(yf1, Yp, q0, 16, hd, sc);\n"
+       << "    } else {\n"
+       << "      load_frag_rows(yf0, Yp, q0, 0, N, hd, sc); load_frag_rows(yf1, Yp, q0, 16, N, hd, sc);\n"
+       << "    }\n"
+       << "    #pragma unroll\n"
+       << "    for (short i = 0; i < 2; ++i) {\n"
+       << "      float s = 0.0f;\n"
+       << "      #pragma unroll\n"
+       << "      for (short j = 0; j < 4; ++j) {\n"
+       << "        s += float(gf0[i * 4 + j]) * float(yf0[i * 4 + j]);\n"
+       << "        s += float(gf1[i * 4 + j]) * float(yf1[i * 4 + j]);\n"
+       << "      }\n"
+       << "      s += simd_shuffle_xor(s, ushort(1));\n"
+       << "      s += simd_shuffle_xor(s, ushort(8));\n"
+       << "      d_row[i] = s;\n"
+       << "      int r = q0 + sc.y + i * 8;\n"
+       << "      if (sc.x == 0 && r < N) Dp[r] = s;\n"
+       << "    }\n";
+  } else {
+    ss << "    frag_bf16 yf0, yf1, gtf0, gtf1, dg0, dg1;\n"
+       << "    if (q_full) {\n"
+       << "      load_frag_vec(yf0, Yp, q0, 0, hd, sc); load_frag_vec(yf1, Yp, q0, 16, hd, sc);\n"
+       << "      load_frag_vec(gtf0, Gatep, q0, 0, ld, sc); load_frag_vec(gtf1, Gatep, q0, 16, ld, sc);\n"
+       << "    } else {\n"
+       << "      load_frag_rows(yf0, Yp, q0, 0, N, hd, sc); load_frag_rows(yf1, Yp, q0, 16, N, hd, sc);\n"
+       << "      load_frag_rows(gtf0, Gatep, q0, 0, N, ld, sc); load_frag_rows(gtf1, Gatep, q0, 16, N, ld, sc);\n"
+       << "    }\n"
+       << "    const bf16x4 gb0 = *(const device bf16x4*)(gbp + sc.x);\n"
+       << "    const bf16x4 gb1 = *(const device bf16x4*)(gbp + 16 + sc.x);\n"
+       << "    #pragma unroll\n"
+       << "    for (short i = 0; i < 2; ++i) {\n"
+       << "      float s = 0.0f;\n"
+       << "      #pragma unroll\n"
+       << "      for (short j = 0; j < 4; ++j) {\n"
+       << "        float go0 = float(gf0[i * 4 + j]);\n"
+       << "        float pv0 = go0 * float(yf0[i * 4 + j]);\n"
+       << "        float sg0 = fast_sigmoid(float(gtf0[i * 4 + j]) + float(gb0[j]));\n"
+       << "        s += pv0;\n"
+       << "        gf0[i * 4 + j] = bf16(go0 * sg0);\n"
+       << "        dg0[i * 4 + j] = bf16(pv0 * (1.0f - sg0));\n"
+       << "        float go1 = float(gf1[i * 4 + j]);\n"
+       << "        float pv1 = go1 * float(yf1[i * 4 + j]);\n"
+       << "        float sg1 = fast_sigmoid(float(gtf1[i * 4 + j]) + float(gb1[j]));\n"
+       << "        s += pv1;\n"
+       << "        gf1[i * 4 + j] = bf16(go1 * sg1);\n"
+       << "        dg1[i * 4 + j] = bf16(pv1 * (1.0f - sg1));\n"
+       << "      }\n"
+       << "      s += simd_shuffle_xor(s, ushort(1));\n"
+       << "      s += simd_shuffle_xor(s, ushort(8));\n"
+       << "      d_row[i] = s;\n"
+       << "      int r = q0 + sc.y + i * 8;\n"
+       << "      if (sc.x == 0 && r < N) Dp[r] = s;\n"
+       << "    }\n"
+       << "    store_frag_bf16_rows(gf0, G_attnp, q0, 0, N, hd, sc);\n"
+       << "    store_frag_bf16_rows(gf1, G_attnp, q0, 16, N, hd, sc);\n"
+       << "    store_frag_bf16_rows(dg0, dGatep, q0, 0, N, hd, sc);\n"
+       << "    store_frag_bf16_rows(dg1, dGatep, q0, 16, N, hd, sc);\n";
+  }
+}
+
+// Forward V5 fast16 (D=32, 32x32 per simdgroup, 4 warps = 128 rows/TG):
+// log2-domain online softmax, mode::multiply on first K-half, overlapped V + bias_a/bias_b
+// bf16x4 loads, fast_sigmoid epilogue, natural-unit L output (ABI-compatible with fbc7.1).
+std::string MakeFwdV5Fast16Body(bool qkvg, bool batched) {
+  std::ostringstream ss;
+  if (batched) {
+    if (qkvg) {
+      ss << "const int B = QKVG_shape[1], N = QKVG_shape[2], H = QKVG_shape[4];\n"
+         << "const int hd = H * 32; const int ld = 4 * hd;\n";
+    } else {
+      ss << "const int B = Q_shape[1], N = Q_shape[2], H = Q_shape[3];\n"
+         << "const int hd = H * 32; const int ld = hd;\n";
+    }
+    ss << "const int tb = int(threadgroup_position_in_grid.z);\n"
+       << "const int t = tb / B;\n"
+       << "const int b = tb - t * B;\n";
+  } else {
+    if (qkvg) {
+      ss << "const int N = QKVG_shape[1], H = QKVG_shape[3];\n"
+         << "const int hd = H * 32; const int ld = 4 * hd;\n";
+    } else {
+      ss << "const int N = Q_shape[1], H = Q_shape[2];\n"
+         << "const int hd = H * 32; const int ld = hd;\n";
+    }
+    ss << "const int b = int(threadgroup_position_in_grid.z);\n"
+       << "const int tb = b;\n";
+  }
+  ss << "const int h = int(threadgroup_position_in_grid.y);\n"
+     << "const int q_block = int(threadgroup_position_in_grid.x);\n"
+     << "const ushort lane = thread_index_in_simdgroup;\n"
+     << "const ushort sg = simdgroup_index_in_threadgroup;\n"
+     << "const int q0 = (q_block * " << kFwdWarps << " + int(sg)) * 32;\n"
+     << "if (q0 >= N) return;\n"
+     << "const int q1 = q0 + 16;\n"
+     << "const bool has_q1 = (q1 < N);\n"
+     << "const short2 sc = nax_coord(lane);\n";
+  if (qkvg) {
+    ss << "const long base_b = long(tb) * long(N) * long(ld) + long(h) * 32;\n"
+       << "const device bf16* Qp = QKVG + base_b;\n"
+       << "const device bf16* Kp = QKVG + base_b + hd;\n"
+       << "const device bf16* Vp = QKVG + base_b + 2 * hd;\n"
+       << "const device bf16* Gatep = QKVG + base_b + 3 * hd;\n";
+    if (batched) {
+      ss << "const long gt = (gb_shape[0] == 1) ? 0 : long(t);\n"
+         << "const device bf16* gbp = gb + (gt * long(H) + long(h)) * 32;\n";
+    } else {
+      ss << "const device bf16* gbp = gb + long(h) * 32;\n";
+    }
+    ss << "device bf16* Yp = Y + long(tb) * long(N) * long(hd) + long(h) * 32;\n";
+  } else {
+    ss << "const long bh_off = long(tb) * long(N) * long(ld) + long(h) * 32;\n"
+       << "const device bf16* Qp = Q + bh_off;\n"
+       << "const device bf16* Kp = K + bh_off;\n"
+       << "const device bf16* Vp = V + bh_off;\n"
+       << "device bf16* Yp = Y + bh_off;\n";
+  }
+  ss << "device float* Lp = L + (long(tb) * H + long(h)) * long(N) * 2;\n";
+  if (batched) {
+    ss << "const long mt = (mask_shape[0] == 1) ? 0 : long(t);\n"
+       << "const long mb = (mask_shape[1] == 1) ? 0 : long(b);\n"
+       << "const auto mp = mask + (mt * long(mask_shape[1]) + mb) * long(N);\n"
+       << "const long bt = (bias_shape[0] == 1) ? 0 : long(t);\n"
+       << "const auto bp = bias + (bt * long(H) + long(h)) * long(N) * long(N);\n";
+  } else {
+    ss << "const long mb = (mask_shape[0] == 1) ? 0 : long(b);\n"
+       << "const auto mp = mask + mb * long(N);\n"
+       << "const auto bp = bias + long(h) * long(N) * long(N);\n";
+  }
+  ss << "frag_bf16 qfa0, qfb0, qfa1, qfb1;\n"
+     << "const bool q_full = (q0 + 32 <= N);\n"
+     << "const bool n_aligned4 = ((N & 3) == 0);\n"
+     << "if (q_full) {\n"
+     << "  load_frag_vec(qfa0, Qp, q0, 0, ld, sc); load_frag_vec(qfb0, Qp, q1, 0, ld, sc);\n"
+     << "  load_frag_vec(qfa1, Qp, q0, 16, ld, sc); load_frag_vec(qfb1, Qp, q1, 16, ld, sc);\n"
+     << "} else {\n"
+     << "  load_frag_rows(qfa0, Qp, q0, 0, N, ld, sc); load_frag_rows(qfb0, Qp, q1, 0, N, ld, sc);\n"
+     << "  load_frag_rows(qfa1, Qp, q0, 16, N, ld, sc); load_frag_rows(qfb1, Qp, q1, 16, N, ld, sc);\n"
+     << "}\n"
+     << "frag_f32 ofa0 = frag_f32(0.0f), ofb0 = frag_f32(0.0f), ofa1 = frag_f32(0.0f), ofb1 = frag_f32(0.0f);\n"
+     << "float row_ma[2] = {-INFINITY, -INFINITY}, row_la[2] = {0.0f, 0.0f};\n"
+     << "float row_mb[2] = {-INFINITY, -INFINITY}, row_lb[2] = {0.0f, 0.0f};\n"
+     << "const int ra0 = q0 + sc.y, ra1 = ra0 + 8;\n"
+     << "const int rb0 = q1 + sc.y, rb1 = rb0 + 8;\n"
+     << "const bool ra0ok = (ra0 < N), ra1ok = (ra1 < N);\n"
+     << "const bool rb0ok = (rb0 < N), rb1ok = (rb1 < N);\n"
+     << "const auto brow_a0 = bp + long(ra0ok ? ra0 : 0) * long(N);\n"
+     << "const auto brow_a1 = bp + long(ra1ok ? ra1 : 0) * long(N);\n"
+     << "const auto brow_b0 = bp + long(rb0ok ? rb0 : 0) * long(N);\n"
+     << "const auto brow_b1 = bp + long(rb1ok ? rb1 : 0) * long(N);\n"
+     << "for (int k0 = 0; k0 < N; k0 += 32) {\n"
+     << "  const bool k_full = (k0 + 32 <= N);\n"
+     << "  frag_bf16 k00, k10, k01, k11;\n"
+     << "  if (k_full) {\n"
+     << "    load_frag_vec(k00, Kp, k0, 0, ld, sc); load_frag_vec(k10, Kp, k0 + 16, 0, ld, sc);\n"
+     << "    load_frag_vec(k01, Kp, k0, 16, ld, sc); load_frag_vec(k11, Kp, k0 + 16, 16, ld, sc);\n"
+     << "  } else {\n"
+     << "    load_frag_rows(k00, Kp, k0, 0, N, ld, sc); load_frag_rows(k10, Kp, k0 + 16, 0, N, ld, sc);\n"
+     << "    load_frag_rows(k01, Kp, k0, 16, N, ld, sc); load_frag_rows(k11, Kp, k0 + 16, 16, N, ld, sc);\n"
+     << "  }\n"
+     << "  frag_f32 sa0, sa1;\n"
+     << "  nax_mma_16x32x16_mul<true>(sa0, sa1, qfa0, k00, k10);\n"
+     << "  nax_mma_16x32x16<true>(sa0, sa1, qfa1, k01, k11);\n"
+     << "  frag_f32 sb0 = frag_f32(0.0f), sb1 = frag_f32(0.0f);\n"
+     << "  if (has_q1) {\n"
+     << "    nax_mma_16x32x16_mul<true>(sb0, sb1, qfb0, k00, k10);\n"
+     << "    nax_mma_16x32x16<true>(sb0, sb1, qfb1, k01, k11);\n"
+     << "  }\n"
+     << "  // Overlap V load + mask/bias_a prefetch (reusing K's dead registers).\n"
+     << "  frag_bf16 v00, v10, v01, v11;\n"
+     << "  if (k_full) {\n"
+     << "    load_frag_vec(v00, Vp, k0, 0, ld, sc); load_frag_vec(v10, Vp, k0 + 16, 0, ld, sc);\n"
+     << "    load_frag_vec(v01, Vp, k0, 16, ld, sc); load_frag_vec(v11, Vp, k0 + 16, 16, ld, sc);\n"
+     << "  } else {\n"
+     << "    load_frag_rows(v00, Vp, k0, 0, N, ld, sc); load_frag_rows(v10, Vp, k0 + 16, 0, N, ld, sc);\n"
+     << "    load_frag_rows(v01, Vp, k0, 16, N, ld, sc); load_frag_rows(v11, Vp, k0 + 16, 16, N, ld, sc);\n"
+     << "  }\n"
+     << "  if (q_full && k_full) {\n"
+     << "    const int c0b = k0 + sc.x, c1b = c0b + 16;\n"
+     << "    bf16x4 bb00, bb10, bb01, bb11;\n"
+     << "    float m0_l2[4], m1_l2[4];\n"
+     << "    if (n_aligned4) {\n"
+     << "      const bf16x4 m0v = *(const device bf16x4*)(mp + c0b);\n"
+     << "      const bf16x4 m1v = *(const device bf16x4*)(mp + c1b);\n"
+     << "      const bf16x4 ba00 = *(const device bf16x4*)(brow_a0 + c0b);\n"
+     << "      const bf16x4 ba10 = *(const device bf16x4*)(brow_a1 + c0b);\n"
+     << "      const bf16x4 ba01 = *(const device bf16x4*)(brow_a0 + c1b);\n"
+     << "      const bf16x4 ba11 = *(const device bf16x4*)(brow_a1 + c1b);\n"
+     << "      bb00 = *(const device bf16x4*)(brow_b0 + c0b);\n"
+     << "      bb10 = *(const device bf16x4*)(brow_b1 + c0b);\n"
+     << "      bb01 = *(const device bf16x4*)(brow_b0 + c1b);\n"
+     << "      bb11 = *(const device bf16x4*)(brow_b1 + c1b);\n"
+     << "      #pragma unroll\n"
+     << "      for (short j = 0; j < 4; ++j) {\n"
+     << "        m0_l2[j] = float(m0v[j]) * kLog2E; m1_l2[j] = float(m1v[j]) * kLog2E;\n"
+     << "        sa0[0 + j] = clamp(fma(sa0[0 + j], kLog2E, fma(float(ba00[j]), kLog2E, m0_l2[j])), kLoL2, kHiL2);\n"
+     << "        sa0[4 + j] = clamp(fma(sa0[4 + j], kLog2E, fma(float(ba10[j]), kLog2E, m0_l2[j])), kLoL2, kHiL2);\n"
+     << "        sa1[0 + j] = clamp(fma(sa1[0 + j], kLog2E, fma(float(ba01[j]), kLog2E, m1_l2[j])), kLoL2, kHiL2);\n"
+     << "        sa1[4 + j] = clamp(fma(sa1[4 + j], kLog2E, fma(float(ba11[j]), kLog2E, m1_l2[j])), kLoL2, kHiL2);\n"
+     << "      }\n"
+     << "    } else {\n"
+     << "      #pragma unroll\n"
+     << "      for (short j = 0; j < 4; ++j) {\n"
+     << "        m0_l2[j] = float(mp[c0b + j]) * kLog2E; m1_l2[j] = float(mp[c1b + j]) * kLog2E;\n"
+     << "        sa0[0 + j] = clamp(fma(sa0[0 + j], kLog2E, fma(float(brow_a0[c0b + j]), kLog2E, m0_l2[j])), kLoL2, kHiL2);\n"
+     << "        sa0[4 + j] = clamp(fma(sa0[4 + j], kLog2E, fma(float(brow_a1[c0b + j]), kLog2E, m0_l2[j])), kLoL2, kHiL2);\n"
+     << "        sa1[0 + j] = clamp(fma(sa1[0 + j], kLog2E, fma(float(brow_a0[c1b + j]), kLog2E, m1_l2[j])), kLoL2, kHiL2);\n"
+     << "        sa1[4 + j] = clamp(fma(sa1[4 + j], kLog2E, fma(float(brow_a1[c1b + j]), kLog2E, m1_l2[j])), kLoL2, kHiL2);\n"
+     << "      }\n"
+     << "    }\n"
+     << "    {\n"
+     << "      float m_new[2] = {row_ma[0], row_ma[1]};\n"
+     << "      row_max_reduce(sa0, sa1, m_new);\n"
+     << "      frag_bf16 pba0, pba1;\n"
+     << "      #pragma unroll\n"
+     << "      for (short i = 0; i < 2; ++i) {\n"
+     << "        float mi = m_new[i];\n"
+     << "        float ai = isinf(row_ma[i]) ? 0.0f : fast::exp2(row_ma[i] - mi);\n"
+     << "        row_ma[i] = mi; row_la[i] *= ai;\n"
+     << "        float ls = 0.0f;\n"
+     << "        #pragma unroll\n"
+     << "        for (short j = 0; j < 4; ++j) {\n"
+     << "          ofa0[i * 4 + j] *= ai; ofa1[i * 4 + j] *= ai;\n"
+     << "          float e0 = fast::exp2(sa0[i * 4 + j] - mi);\n"
+     << "          float e1 = fast::exp2(sa1[i * 4 + j] - mi);\n"
+     << "          ls += e0 + e1;\n"
+     << "          pba0[i * 4 + j] = bf16(e0); pba1[i * 4 + j] = bf16(e1);\n"
+     << "        }\n"
+     << "        ls += simd_shuffle_xor(ls, ushort(1));\n"
+     << "        ls += simd_shuffle_xor(ls, ushort(8));\n"
+     << "        row_la[i] += ls;\n"
+     << "      }\n"
+     << "      nax_mma_16x32x16<false>(ofa0, ofa1, pba0, v00, v01);\n"
+     << "      nax_mma_16x32x16<false>(ofa0, ofa1, pba1, v10, v11);\n"
+     << "    }\n"
+     << "    if (n_aligned4) {\n"
+     << "      #pragma unroll\n"
+     << "      for (short j = 0; j < 4; ++j) {\n"
+     << "        sb0[0 + j] = clamp(fma(sb0[0 + j], kLog2E, fma(float(bb00[j]), kLog2E, m0_l2[j])), kLoL2, kHiL2);\n"
+     << "        sb0[4 + j] = clamp(fma(sb0[4 + j], kLog2E, fma(float(bb10[j]), kLog2E, m0_l2[j])), kLoL2, kHiL2);\n"
+     << "        sb1[0 + j] = clamp(fma(sb1[0 + j], kLog2E, fma(float(bb01[j]), kLog2E, m1_l2[j])), kLoL2, kHiL2);\n"
+     << "        sb1[4 + j] = clamp(fma(sb1[4 + j], kLog2E, fma(float(bb11[j]), kLog2E, m1_l2[j])), kLoL2, kHiL2);\n"
+     << "      }\n"
+     << "    } else {\n"
+     << "      #pragma unroll\n"
+     << "      for (short j = 0; j < 4; ++j) {\n"
+     << "        sb0[0 + j] = clamp(fma(sb0[0 + j], kLog2E, fma(float(brow_b0[c0b + j]), kLog2E, m0_l2[j])), kLoL2, kHiL2);\n"
+     << "        sb0[4 + j] = clamp(fma(sb0[4 + j], kLog2E, fma(float(brow_b1[c0b + j]), kLog2E, m0_l2[j])), kLoL2, kHiL2);\n"
+     << "        sb1[0 + j] = clamp(fma(sb1[0 + j], kLog2E, fma(float(brow_b0[c1b + j]), kLog2E, m1_l2[j])), kLoL2, kHiL2);\n"
+     << "        sb1[4 + j] = clamp(fma(sb1[4 + j], kLog2E, fma(float(brow_b1[c1b + j]), kLog2E, m1_l2[j])), kLoL2, kHiL2);\n"
+     << "      }\n"
+     << "    }\n"
+     << "    {\n"
+     << "      float m_new[2] = {row_mb[0], row_mb[1]};\n"
+     << "      row_max_reduce(sb0, sb1, m_new);\n"
+     << "      frag_bf16 pbb0, pbb1;\n"
+     << "      #pragma unroll\n"
+     << "      for (short i = 0; i < 2; ++i) {\n"
+     << "        float mi = m_new[i];\n"
+     << "        float ai = isinf(row_mb[i]) ? 0.0f : fast::exp2(row_mb[i] - mi);\n"
+     << "        row_mb[i] = mi; row_lb[i] *= ai;\n"
+     << "        float ls = 0.0f;\n"
+     << "        #pragma unroll\n"
+     << "        for (short j = 0; j < 4; ++j) {\n"
+     << "          ofb0[i * 4 + j] *= ai; ofb1[i * 4 + j] *= ai;\n"
+     << "          float e0 = fast::exp2(sb0[i * 4 + j] - mi);\n"
+     << "          float e1 = fast::exp2(sb1[i * 4 + j] - mi);\n"
+     << "          ls += e0 + e1;\n"
+     << "          pbb0[i * 4 + j] = bf16(e0); pbb1[i * 4 + j] = bf16(e1);\n"
+     << "        }\n"
+     << "        ls += simd_shuffle_xor(ls, ushort(1));\n"
+     << "        ls += simd_shuffle_xor(ls, ushort(8));\n"
+     << "        row_lb[i] += ls;\n"
+     << "      }\n"
+     << "      nax_mma_16x32x16<false>(ofb0, ofb1, pbb0, v00, v01);\n"
+     << "      nax_mma_16x32x16<false>(ofb0, ofb1, pbb1, v10, v11);\n"
+     << "    }\n"
+     << "  } else {\n"
+     << "    #pragma unroll\n"
+     << "    for (short j = 0; j < 4; ++j) {\n"
+     << "      int c0 = k0 + sc.x + j, c1 = c0 + 16;\n"
+     << "      float m0_l2 = (c0 < N) ? (float(mp[c0]) * kLog2E) : 0.0f;\n"
+     << "      float m1_l2 = (c1 < N) ? (float(mp[c1]) * kLog2E) : 0.0f;\n"
+     << "      sa0[0 + j] = (ra0ok && c0 < N) ? clamp(fma(sa0[0 + j], kLog2E, fma(float(brow_a0[c0]), kLog2E, m0_l2)), kLoL2, kHiL2) : -INFINITY;\n"
+     << "      sa0[4 + j] = (ra1ok && c0 < N) ? clamp(fma(sa0[4 + j], kLog2E, fma(float(brow_a1[c0]), kLog2E, m0_l2)), kLoL2, kHiL2) : -INFINITY;\n"
+     << "      sa1[0 + j] = (ra0ok && c1 < N) ? clamp(fma(sa1[0 + j], kLog2E, fma(float(brow_a0[c1]), kLog2E, m1_l2)), kLoL2, kHiL2) : -INFINITY;\n"
+     << "      sa1[4 + j] = (ra1ok && c1 < N) ? clamp(fma(sa1[4 + j], kLog2E, fma(float(brow_a1[c1]), kLog2E, m1_l2)), kLoL2, kHiL2) : -INFINITY;\n"
+     << "      sb0[0 + j] = (rb0ok && c0 < N) ? clamp(fma(sb0[0 + j], kLog2E, fma(float(brow_b0[c0]), kLog2E, m0_l2)), kLoL2, kHiL2) : -INFINITY;\n"
+     << "      sb0[4 + j] = (rb1ok && c0 < N) ? clamp(fma(sb0[4 + j], kLog2E, fma(float(brow_b1[c0]), kLog2E, m0_l2)), kLoL2, kHiL2) : -INFINITY;\n"
+     << "      sb1[0 + j] = (rb0ok && c1 < N) ? clamp(fma(sb1[0 + j], kLog2E, fma(float(brow_b0[c1]), kLog2E, m1_l2)), kLoL2, kHiL2) : -INFINITY;\n"
+     << "      sb1[4 + j] = (rb1ok && c1 < N) ? clamp(fma(sb1[4 + j], kLog2E, fma(float(brow_b1[c1]), kLog2E, m1_l2)), kLoL2, kHiL2) : -INFINITY;\n"
+     << "    }\n"
+     << "    {\n"
+     << "      float m_new[2] = {row_ma[0], row_ma[1]};\n"
+     << "      row_max_reduce(sa0, sa1, m_new);\n"
+     << "      frag_bf16 pba0, pba1;\n"
+     << "      #pragma unroll\n"
+     << "      for (short i = 0; i < 2; ++i) {\n"
+     << "        float mi = m_new[i];\n"
+     << "        float ai = (isinf(mi) || isinf(row_ma[i])) ? 0.0f : fast::exp2(row_ma[i] - mi);\n"
+     << "        row_ma[i] = mi; row_la[i] *= ai;\n"
+     << "        float ls = 0.0f;\n"
+     << "        #pragma unroll\n"
+     << "        for (short j = 0; j < 4; ++j) {\n"
+     << "          ofa0[i * 4 + j] *= ai; ofa1[i * 4 + j] *= ai;\n"
+     << "          float e0 = (isinf(mi) || isinf(sa0[i * 4 + j])) ? 0.0f : fast::exp2(sa0[i * 4 + j] - mi);\n"
+     << "          float e1 = (isinf(mi) || isinf(sa1[i * 4 + j])) ? 0.0f : fast::exp2(sa1[i * 4 + j] - mi);\n"
+     << "          ls += e0 + e1;\n"
+     << "          pba0[i * 4 + j] = bf16(e0); pba1[i * 4 + j] = bf16(e1);\n"
+     << "        }\n"
+     << "        ls += simd_shuffle_xor(ls, ushort(1));\n"
+     << "        ls += simd_shuffle_xor(ls, ushort(8));\n"
+     << "        row_la[i] += ls;\n"
+     << "      }\n"
+     << "      nax_mma_16x32x16<false>(ofa0, ofa1, pba0, v00, v01);\n"
+     << "      nax_mma_16x32x16<false>(ofa0, ofa1, pba1, v10, v11);\n"
+     << "    }\n"
+     << "    if (has_q1) {\n"
+     << "      float m_new[2] = {row_mb[0], row_mb[1]};\n"
+     << "      row_max_reduce(sb0, sb1, m_new);\n"
+     << "      frag_bf16 pbb0, pbb1;\n"
+     << "      #pragma unroll\n"
+     << "      for (short i = 0; i < 2; ++i) {\n"
+     << "        float mi = m_new[i];\n"
+     << "        float ai = (isinf(mi) || isinf(row_mb[i])) ? 0.0f : fast::exp2(row_mb[i] - mi);\n"
+     << "        row_mb[i] = mi; row_lb[i] *= ai;\n"
+     << "        float ls = 0.0f;\n"
+     << "        #pragma unroll\n"
+     << "        for (short j = 0; j < 4; ++j) {\n"
+     << "          ofb0[i * 4 + j] *= ai; ofb1[i * 4 + j] *= ai;\n"
+     << "          float e0 = (isinf(mi) || isinf(sb0[i * 4 + j])) ? 0.0f : fast::exp2(sb0[i * 4 + j] - mi);\n"
+     << "          float e1 = (isinf(mi) || isinf(sb1[i * 4 + j])) ? 0.0f : fast::exp2(sb1[i * 4 + j] - mi);\n"
+     << "          ls += e0 + e1;\n"
+     << "          pbb0[i * 4 + j] = bf16(e0); pbb1[i * 4 + j] = bf16(e1);\n"
+     << "        }\n"
+     << "        ls += simd_shuffle_xor(ls, ushort(1));\n"
+     << "        ls += simd_shuffle_xor(ls, ushort(8));\n"
+     << "        row_lb[i] += ls;\n"
+     << "      }\n"
+     << "      nax_mma_16x32x16<false>(ofb0, ofb1, pbb0, v00, v01);\n"
+     << "      nax_mma_16x32x16<false>(ofb0, ofb1, pbb1, v10, v11);\n"
+     << "    }\n"
+     << "  }\n"
+     << "}\n";
+  if (qkvg) {
+    ss << "const bf16x4 gb0 = *(const device bf16x4*)(gbp + sc.x);\n"
+       << "const bf16x4 gb1 = *(const device bf16x4*)(gbp + 16 + sc.x);\n"
+       << "frag_bf16 gtfa0, gtfa1;\n"
+       << "if (q_full) {\n"
+       << "  load_frag_vec(gtfa0, Gatep, q0, 0, ld, sc); load_frag_vec(gtfa1, Gatep, q0, 16, ld, sc);\n"
+       << "} else {\n"
+       << "  load_frag_rows(gtfa0, Gatep, q0, 0, N, ld, sc); load_frag_rows(gtfa1, Gatep, q0, 16, N, ld, sc);\n"
+       << "}\n"
+       << "#pragma unroll\n"
+       << "for (short i = 0; i < 2; ++i) {\n"
+       << "  float inv = (row_la[i] > 0.0f) ? (1.0f / row_la[i]) : 0.0f;\n"
+       << "  #pragma unroll\n"
+       << "  for (short j = 0; j < 4; ++j) {\n"
+       << "    ofa0[i * 4 + j] = (ofa0[i * 4 + j] * inv) * fast_sigmoid(float(gtfa0[i * 4 + j]) + float(gb0[j]));\n"
+       << "    ofa1[i * 4 + j] = (ofa1[i * 4 + j] * inv) * fast_sigmoid(float(gtfa1[i * 4 + j]) + float(gb1[j]));\n"
+       << "  }\n"
+       << "  int r = q0 + sc.y + i * 8;\n"
+       << "  if (sc.x == 0 && r < N) { Lp[2 * r] = (row_la[i] > 0.0f) ? from_lm_l2(row_ma[i]) : -INFINITY; Lp[2 * r + 1] = inv; }\n"
+       << "}\n"
+       << "store_frag_rows(ofa0, Yp, q0, 0, N, hd, sc);\n"
+       << "store_frag_rows(ofa1, Yp, q0, 16, N, hd, sc);\n"
+       << "if (has_q1) {\n"
+       << "  frag_bf16 gtfb0, gtfb1;\n"
+       << "  if (q_full) {\n"
+       << "    load_frag_vec(gtfb0, Gatep, q1, 0, ld, sc); load_frag_vec(gtfb1, Gatep, q1, 16, ld, sc);\n"
+       << "  } else {\n"
+       << "    load_frag_rows(gtfb0, Gatep, q1, 0, N, ld, sc); load_frag_rows(gtfb1, Gatep, q1, 16, N, ld, sc);\n"
+       << "  }\n"
+       << "  #pragma unroll\n"
+       << "  for (short i = 0; i < 2; ++i) {\n"
+       << "    float inv = (row_lb[i] > 0.0f) ? (1.0f / row_lb[i]) : 0.0f;\n"
+       << "    #pragma unroll\n"
+       << "    for (short j = 0; j < 4; ++j) {\n"
+       << "      ofb0[i * 4 + j] = (ofb0[i * 4 + j] * inv) * fast_sigmoid(float(gtfb0[i * 4 + j]) + float(gb0[j]));\n"
+       << "      ofb1[i * 4 + j] = (ofb1[i * 4 + j] * inv) * fast_sigmoid(float(gtfb1[i * 4 + j]) + float(gb1[j]));\n"
+       << "    }\n"
+       << "    int r = q1 + sc.y + i * 8;\n"
+       << "    if (sc.x == 0 && r < N) { Lp[2 * r] = (row_lb[i] > 0.0f) ? from_lm_l2(row_mb[i]) : -INFINITY; Lp[2 * r + 1] = inv; }\n"
+       << "  }\n"
+       << "  store_frag_rows(ofb0, Yp, q1, 0, N, hd, sc);\n"
+       << "  store_frag_rows(ofb1, Yp, q1, 16, N, hd, sc);\n"
+       << "}\n";
+  } else {
+    ss << "#pragma unroll\n"
+       << "for (short i = 0; i < 2; ++i) {\n"
+       << "  float inv = (row_la[i] > 0.0f) ? (1.0f / row_la[i]) : 0.0f;\n"
+       << "  #pragma unroll\n"
+       << "  for (short j = 0; j < 4; ++j) { ofa0[i * 4 + j] *= inv; ofa1[i * 4 + j] *= inv; }\n"
+       << "  int r = q0 + sc.y + i * 8;\n"
+       << "  if (sc.x == 0 && r < N) { Lp[2 * r] = (row_la[i] > 0.0f) ? from_lm_l2(row_ma[i]) : -INFINITY; Lp[2 * r + 1] = inv; }\n"
+       << "}\n"
+       << "store_frag_rows(ofa0, Yp, q0, 0, N, hd, sc);\n"
+       << "store_frag_rows(ofa1, Yp, q0, 16, N, hd, sc);\n"
+       << "if (has_q1) {\n"
+       << "  #pragma unroll\n"
+       << "  for (short i = 0; i < 2; ++i) {\n"
+       << "    float inv = (row_lb[i] > 0.0f) ? (1.0f / row_lb[i]) : 0.0f;\n"
+       << "    #pragma unroll\n"
+       << "    for (short j = 0; j < 4; ++j) { ofb0[i * 4 + j] *= inv; ofb1[i * 4 + j] *= inv; }\n"
+       << "    int r = q1 + sc.y + i * 8;\n"
+       << "    if (sc.x == 0 && r < N) { Lp[2 * r] = (row_lb[i] > 0.0f) ? from_lm_l2(row_mb[i]) : -INFINITY; Lp[2 * r + 1] = inv; }\n"
+       << "  }\n"
+       << "  store_frag_rows(ofb0, Yp, q1, 0, N, hd, sc);\n"
+       << "  store_frag_rows(ofb1, Yp, q1, 16, N, hd, sc);\n"
+       << "}\n";
+  }
+  return ss.str();
+}
+
+// Backward dq_on2 V5 fast16 (D=32, FP32 dBslab, bg_warps in {4, 8}):
+// mode::multiply on first K-half, log2-domain softmax (lm_l2 hoisted outside k0 loop),
+// bf16x4 bias/mask kept packed (saving 12 regs vs float[4] arrays), optional fused drow prologue.
+std::string MakeBwdDqV5Fast16Body(bool qkvg, int bg_warps, bool batched,
+                                  bool direct_pack4, bool fuse_drow,
+                                  bool emit_smem_decl, bool interleave_t) {
+  const bool use_vec4 = (bg_warps == 4);
+  const char* db_vec_f = use_vec4 ? "float4" : "float2";
+  const int db_vec_n = use_vec4 ? 4 : 2;
+  const int smem_vec4s = (bg_warps * 512) / 4;
+  std::ostringstream ss;
+  if (batched) {
+    if (qkvg) {
+      ss << "const int T = QKVG_shape[0], B = QKVG_shape[1], N = QKVG_shape[2], H = QKVG_shape[4];\n"
+         << "const int hd = H * 32; const int ld = 4 * hd;\n";
+    } else {
+      ss << "const int T = Q_shape[0], B = Q_shape[1], N = Q_shape[2], H = Q_shape[3];\n"
+         << "const int hd = H * 32; const int ld = hd;\n";
+    }
+    ss << "(void)T;\n";
+  } else {
+    if (qkvg) {
+      ss << "const int B = QKVG_shape[0], N = QKVG_shape[1], H = QKVG_shape[3];\n"
+         << "const int hd = H * 32; const int ld = 4 * hd;\n";
+    } else {
+      ss << "const int B = Q_shape[0], N = Q_shape[1], H = Q_shape[2];\n"
+         << "const int hd = H * 32; const int ld = hd;\n";
+    }
+  }
+  ss << "const int q0 = int(threadgroup_position_in_grid.x) * 16;\n"
+     << "const int h = int(threadgroup_position_in_grid.y);\n";
+  if (!interleave_t) {
+    ss << "const int z_id = int(threadgroup_position_in_grid.z);\n";
+  }
+  ss << "const ushort lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;\n"
+     << "const uint tid = uint(sg) * 32u + uint(lane);\n"
+     << "const short2 sc = nax_coord(lane);\n"
+     << "const long nbg = (long(B) + " << (bg_warps - 1) << ") / " << bg_warps << ";\n"
+     << "const long S = long(SLABS);\n";
+  if (batched) {
+    if (interleave_t) {
+      ss << "const int t = t_grp;\n"
+         << "const int slab = z_in_t;\n";
+    } else {
+      ss << "const int t = z_id / int(S);\n"
+         << "const int slab = z_id - t * int(S);\n";
+    }
+    ss << "const long bt = (bias_shape[0] == 1) ? 0 : long(t);\n"
+       << "const auto bp = bias + (bt * long(H) + long(h)) * long(N) * long(N);\n"
+       << "device float* dBp = dBslab + ((long(t) * S + long(slab)) * long(H) + long(h)) * long(N) * long(N);\n";
+  } else {
+    ss << "const int slab = z_id;\n"
+       << "const auto bp = bias + long(h) * long(N) * long(N);\n"
+       << "device float* dBp = dBslab + (long(slab) * long(H) + long(h)) * long(N) * long(N);\n";
+  }
+  ss << "const int bg_begin = int((long(slab) * nbg) / S);\n"
+     << "const int bg_end = int(((long(slab) + 1) * nbg) / S);\n"
+     << "const bool q_full = (q0 + 16 <= N);\n"
+     << "const bool n_aligned4 = ((N & 3) == 0);\n"
+     << "const bool db_align_ok = " << (use_vec4 ? "n_aligned4" : "((N & 1) == 0)") << ";\n"
+     << "const int r0 = q0 + sc.y, r1 = r0 + 8;\n"
+     << "const bool r0_in = (r0 < N), r1_in = (r1 < N);\n"
+     << "const auto brow0 = bp + long(r0_in ? r0 : 0) * long(N);\n"
+     << "const auto brow1 = bp + long(r1_in ? r1 : 0) * long(N);\n"
+     << "const int smem_base4 = int(sg) * 128;\n"
+     << "const int db_row_l = " << (use_vec4 ? "int(tid >> 3)" : "int(tid >> 4)") << ";\n"
+     << "const int db_col_l = " << (use_vec4 ? "int(tid & 7u) * 4" : "int(tid & 15u) * 2") << ";\n"
+     << "const int db_gr = q0 + db_row_l;\n"
+     << "const bool db_gr_ok = (db_gr < N);\n";
+  if (emit_smem_decl) {
+    ss << "threadgroup float4 ds_smem4[" << smem_vec4s << "];\n";
+  }
+  ss << "for (int bg = bg_begin; bg < bg_end; ++bg) {\n"
+     << "  const bool first_bg = (bg == bg_begin);\n"
+     << "  const int b = bg * " << bg_warps << " + int(sg);\n"
+     << "  const bool b_ok = (b < B);\n"
+     << "  const int b_clamped = b_ok ? b : 0;\n"
+     << (batched ? "  const long tb = long(t) * long(B) + long(b_clamped);\n" : "  const long tb = long(b_clamped);\n")
+     << "  const long bh_hd = tb * long(N) * long(hd) + long(h) * 32;\n"
+     << "  const long bhn_off = (tb * H + long(h)) * long(N);\n";
+  if (qkvg) {
+    ss << "  const long base_b = tb * long(N) * long(ld) + long(h) * 32;\n"
+       << "  const device bf16* Qp = QKVG + base_b;\n"
+       << "  const device bf16* Kp = QKVG + base_b + hd;\n"
+       << "  const device bf16* Vp = QKVG + base_b + 2 * hd;\n";
+    if (fuse_drow) {
+      ss << "  const device bf16* Gatep = QKVG + base_b + 3 * hd;\n"
+         << "  const device bf16* Yp = Y_gated + bh_hd;\n"
+         << "  const device bf16* Gp = G_out + bh_hd;\n"
+         << "  device bf16* G_attnp = G_attn + bh_hd;\n"
+         << "  device bf16* dGatep = dGate + bh_hd;\n";
+      if (batched) {
+        ss << "  const long gt = (gb_shape[0] == 1) ? 0 : long(t);\n"
+           << "  const device bf16* gbp = gb + (gt * long(H) + long(h)) * 32;\n";
+      } else {
+        ss << "  const device bf16* gbp = gb + long(h) * 32;\n";
+      }
+    } else {
+      ss << "  const device bf16* Gp = G + bh_hd;\n";
+    }
+  } else {
+    ss << "  const device bf16* Qp = Q + bh_hd;\n"
+       << "  const device bf16* Kp = K + bh_hd;\n"
+       << "  const device bf16* Vp = V + bh_hd;\n"
+       << "  const device bf16* Gp = G + bh_hd;\n";
+    if (fuse_drow) {
+      ss << "  const device bf16* Yp = Y + bh_hd;\n";
+    }
+  }
+  if (direct_pack4) {
+    ss << "  device bf16* dQp = dQKVG + base_b;\n"
+       << "  device bf16* dGp = dQKVG + base_b + 3 * hd;\n"
+       << "  const device bf16* dGatep = dGate + bh_hd;\n";
+  } else {
+    ss << "  device bf16* dQp = dQ + bh_hd;\n";
+  }
+  ss << "  const auto Lp = L + bhn_off * 2;\n"
+     << "  " << (fuse_drow ? "device float* Dp = D + bhn_off;\n" : "const auto Dp = D + bhn_off;\n");
+  if (batched) {
+    ss << "  const long mt = (mask_shape[0] == 1) ? 0 : long(t);\n"
+       << "  const long mb = (mask_shape[1] == 1) ? 0 : long(b_clamped);\n"
+       << "  const auto mp = mask + (mt * long(mask_shape[1]) + mb) * long(N);\n";
+  } else {
+    ss << "  const long mb = (mask_shape[0] == 1) ? 0 : long(b_clamped);\n"
+       << "  const auto mp = mask + mb * long(N);\n";
+  }
+  ss << "  frag_bf16 qf0, gf0, qf1, gf1;\n"
+     << "  const bool r0ok = b_ok && r0_in, r1ok = b_ok && r1_in;\n"
+     << "  float d_row[2] = {0.0f, 0.0f};\n"
+     << "  if (b_ok) {\n"
+     << "    if (q_full) {\n"
+     << "      load_frag_vec(qf0, Qp, q0, 0, ld, sc); load_frag_vec(gf0, Gp, q0, 0, hd, sc);\n"
+     << "      load_frag_vec(qf1, Qp, q0, 16, ld, sc); load_frag_vec(gf1, Gp, q0, 16, hd, sc);\n"
+     << "    } else {\n"
+     << "      load_frag_rows(qf0, Qp, q0, 0, N, ld, sc); load_frag_rows(gf0, Gp, q0, 0, N, hd, sc);\n"
+     << "      load_frag_rows(qf1, Qp, q0, 16, N, ld, sc); load_frag_rows(gf1, Gp, q0, 16, N, hd, sc);\n"
+     << "    }\n";
+  if (fuse_drow) {
+    EmitFusedDrowPrologueFast16(ss, qkvg);
+  } else {
+    ss << "    d_row[0] = r0ok ? Dp[r0] : 0.0f; d_row[1] = r1ok ? Dp[r1] : 0.0f;\n";
+  }
+  ss << "  }\n"
+     << "  float lm_l2[2] = {r0ok ? to_lm_l2(Lp[2 * r0]) : kLoL2, r1ok ? to_lm_l2(Lp[2 * r1]) : kLoL2};\n"
+     << "  float li_row[2] = {r0ok ? Lp[2 * r0 + 1] : 0.0f, r1ok ? Lp[2 * r1 + 1] : 0.0f};\n"
+     << "  frag_f32 dqf0 = frag_f32(0.0f), dqf1 = frag_f32(0.0f);\n"
+     << "  for (int k0 = 0; k0 < N; k0 += 32) {\n"
+     << "    const bool k_full = (k0 + 32 <= N);\n"
+     << "    const int db_gc = k0 + db_col_l;\n"
+     << "    const bool db_vec_ok = db_align_ok && k_full && db_gr_ok;\n"
+     << "    const long db_off = long(db_gr) * long(N) + db_gc;\n"
+     << "    " << db_vec_f << " db_prev = " << db_vec_f << "(0.0f);\n"
+     << "    if (!first_bg && db_vec_ok) {\n"
+     << "      db_prev = *(const device " << db_vec_f << "*)(dBp + db_off);\n"
+     << "    }\n"
+     << "    if (b_ok) {\n"
+     << "      frag_bf16 k00, k10, v00, v10, k01, k11, v01, v11;\n"
+     << "      if (k_full) {\n"
+     << "        load_frag_vec(k00, Kp, k0, 0, ld, sc); load_frag_vec(k10, Kp, k0 + 16, 0, ld, sc);\n"
+     << "        load_frag_vec(k01, Kp, k0, 16, ld, sc); load_frag_vec(k11, Kp, k0 + 16, 16, ld, sc);\n"
+     << "      } else {\n"
+     << "        load_frag_rows(k00, Kp, k0, 0, N, ld, sc); load_frag_rows(k10, Kp, k0 + 16, 0, N, ld, sc);\n"
+     << "        load_frag_rows(k01, Kp, k0, 16, N, ld, sc); load_frag_rows(k11, Kp, k0 + 16, 16, N, ld, sc);\n"
+     << "      }\n"
+     << "      frag_f32 s0, s1;\n"
+     << "      nax_mma_16x32x16_mul<true>(s0, s1, qf0, k00, k10);\n"
+     << "      nax_mma_16x32x16<true>(s0, s1, qf1, k01, k11);\n"
+     << "      if (k_full) {\n"
+     << "        load_frag_vec(v00, Vp, k0, 0, ld, sc); load_frag_vec(v10, Vp, k0 + 16, 0, ld, sc);\n"
+     << "        load_frag_vec(v01, Vp, k0, 16, ld, sc); load_frag_vec(v11, Vp, k0 + 16, 16, ld, sc);\n"
+     << "      } else {\n"
+     << "        load_frag_rows(v00, Vp, k0, 0, N, ld, sc); load_frag_rows(v10, Vp, k0 + 16, 0, N, ld, sc);\n"
+     << "        load_frag_rows(v01, Vp, k0, 16, N, ld, sc); load_frag_rows(v11, Vp, k0 + 16, 16, N, ld, sc);\n"
+     << "      }\n"
+     << "      bf16x4 m0v, m1v, b00, b10, b01, b11;\n"
+     << "      const int c0b = k0 + sc.x, c1b = c0b + 16;\n"
+     << "      if (q_full && k_full && n_aligned4) {\n"
+     << "        m0v = *(const device bf16x4*)(mp + c0b);\n"
+     << "        m1v = *(const device bf16x4*)(mp + c1b);\n"
+     << "        b00 = *(const device bf16x4*)(brow0 + c0b);\n"
+     << "        b10 = *(const device bf16x4*)(brow1 + c0b);\n"
+     << "        b01 = *(const device bf16x4*)(brow0 + c1b);\n"
+     << "        b11 = *(const device bf16x4*)(brow1 + c1b);\n"
+     << "      }\n"
+     << "      frag_f32 dp0, dp1;\n"
+     << "      nax_mma_16x32x16_mul<true>(dp0, dp1, gf0, v00, v10);\n"
+     << "      nax_mma_16x32x16<true>(dp0, dp1, gf1, v01, v11);\n"
+     << "      frag_bf16 ds0, ds1;\n"
+     << "      if (q_full && k_full) {\n"
+     << "        float m0_l2[4], m1_l2[4];\n"
+     << "        if (n_aligned4) {\n"
+     << "          #pragma unroll\n"
+     << "          for (short j = 0; j < 4; ++j) { m0_l2[j] = float(m0v[j]) * kLog2E; m1_l2[j] = float(m1v[j]) * kLog2E; }\n"
+     << "        } else {\n"
+     << "          #pragma unroll\n"
+     << "          for (short j = 0; j < 4; ++j) {\n"
+     << "            m0_l2[j] = float(mp[c0b + j]) * kLog2E; m1_l2[j] = float(mp[c1b + j]) * kLog2E;\n"
+     << "            b00[j] = brow0[c0b + j]; b10[j] = brow1[c0b + j];\n"
+     << "            b01[j] = brow0[c1b + j]; b11[j] = brow1[c1b + j];\n"
+     << "          }\n"
+     << "        }\n"
+     << "        #pragma unroll\n"
+     << "        for (short i = 0; i < 2; ++i) {\n"
+     << "          float lm = lm_l2[i], li = li_row[i], di = d_row[i];\n"
+     << "          int sr_off4 = smem_base4 + (sc.y + i * 8) * 8 + (sc.x >> 2);\n"
+     << "          float4 fsv0 = float4(0.0f), fsv1 = float4(0.0f);\n"
+     << "          if (li > 0.0f) {\n"
+     << "            #pragma unroll\n"
+     << "            for (short j = 0; j < 4; ++j) {\n"
+     << "              float bv0 = float((i == 0) ? b00[j] : b10[j]);\n"
+     << "              float bv1 = float((i == 0) ? b01[j] : b11[j]);\n"
+     << "              float z0 = fma(s0[i * 4 + j], kLog2E, fma(bv0, kLog2E, m0_l2[j]));\n"
+     << "              float c0 = clamp(z0, kLoL2, kHiL2);\n"
+     << "              float cd0 = (z0 > kLoL2 && z0 < kHiL2) ? 1.0f : ((z0 == kLoL2 || z0 == kHiL2) ? 0.5f : 0.0f);\n"
+     << "              fsv0[j] = (fast::exp2(c0 - lm) * li) * (dp0[i * 4 + j] - di) * cd0;\n"
+     << "              float z1 = fma(s1[i * 4 + j], kLog2E, fma(bv1, kLog2E, m1_l2[j]));\n"
+     << "              float c1 = clamp(z1, kLoL2, kHiL2);\n"
+     << "              float cd1 = (z1 > kLoL2 && z1 < kHiL2) ? 1.0f : ((z1 == kLoL2 || z1 == kHiL2) ? 0.5f : 0.0f);\n"
+     << "              fsv1[j] = (fast::exp2(c1 - lm) * li) * (dp1[i * 4 + j] - di) * cd1;\n"
+     << "              ds0[i * 4 + j] = bf16(fsv0[j]); ds1[i * 4 + j] = bf16(fsv1[j]);\n"
+     << "            }\n"
+     << "          } else {\n"
+     << "            #pragma unroll\n"
+     << "            for (short j = 0; j < 4; ++j) { ds0[i * 4 + j] = bf16(0.0f); ds1[i * 4 + j] = bf16(0.0f); }\n"
+     << "          }\n"
+     << "          ds_smem4[sr_off4] = fsv0;\n"
+     << "          ds_smem4[sr_off4 + 4] = fsv1;\n"
+     << "        }\n"
+     << "      } else {\n"
+     << "        #pragma unroll\n"
+     << "        for (short i = 0; i < 2; ++i) {\n"
+     << "          bool rok = (i == 0) ? r0ok : r1ok; float lm = lm_l2[i], li = li_row[i], di = d_row[i];\n"
+     << "          const auto brow = (i == 0) ? brow0 : brow1;\n"
+     << "          int sr_off4 = smem_base4 + (sc.y + i * 8) * 8 + (sc.x >> 2);\n"
+     << "          float4 fsv0 = float4(0.0f), fsv1 = float4(0.0f);\n"
+     << "          #pragma unroll\n"
+     << "          for (short j = 0; j < 4; ++j) {\n"
+     << "            int c0 = k0 + sc.x + j, c1 = c0 + 16; float dsv0 = 0.0f, dsv1 = 0.0f;\n"
+     << "            if (rok && c0 < N && li > 0.0f) {\n"
+     << "              float z = fma(s0[i * 4 + j], kLog2E, fma(float(brow[c0]), kLog2E, float(mp[c0]) * kLog2E));\n"
+     << "              float c = clamp(z, kLoL2, kHiL2);\n"
+     << "              float cd = (z > kLoL2 && z < kHiL2) ? 1.0f : ((z == kLoL2 || z == kHiL2) ? 0.5f : 0.0f);\n"
+     << "              dsv0 = (fast::exp2(c - lm) * li) * (dp0[i * 4 + j] - di) * cd;\n"
+     << "            }\n"
+     << "            if (rok && c1 < N && li > 0.0f) {\n"
+     << "              float z = fma(s1[i * 4 + j], kLog2E, fma(float(brow[c1]), kLog2E, float(mp[c1]) * kLog2E));\n"
+     << "              float c = clamp(z, kLoL2, kHiL2);\n"
+     << "              float cd = (z > kLoL2 && z < kHiL2) ? 1.0f : ((z == kLoL2 || z == kHiL2) ? 0.5f : 0.0f);\n"
+     << "              dsv1 = (fast::exp2(c - lm) * li) * (dp1[i * 4 + j] - di) * cd;\n"
+     << "            }\n"
+     << "            ds0[i * 4 + j] = bf16(dsv0); ds1[i * 4 + j] = bf16(dsv1);\n"
+     << "            fsv0[j] = dsv0; fsv1[j] = dsv1;\n"
+     << "          }\n"
+     << "          ds_smem4[sr_off4] = fsv0;\n"
+     << "          ds_smem4[sr_off4 + 4] = fsv1;\n"
+     << "        }\n"
+     << "      }\n"
+     << "      nax_mma_16x32x16<false>(dqf0, dqf1, ds0, k00, k01);\n"
+     << "      nax_mma_16x32x16<false>(dqf0, dqf1, ds1, k10, k11);\n"
+     << "    } else {\n"
+     << "      #pragma unroll\n"
+     << "      for (short i = 0; i < 2; ++i) {\n"
+     << "        int sr_off4 = smem_base4 + (sc.y + i * 8) * 8 + (sc.x >> 2);\n"
+     << "        ds_smem4[sr_off4] = float4(0.0f);\n"
+     << "        ds_smem4[sr_off4 + 4] = float4(0.0f);\n"
+     << "      }\n"
+     << "    }\n"
+     << "    threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+  if (use_vec4) {
+    ss << "    const int d4 = int(tid);\n"
+       << "    float4 sum = (ds_smem4[d4] + ds_smem4[d4 + 128]) + (ds_smem4[d4 + 256] + ds_smem4[d4 + 384]);\n";
+  } else {
+    ss << "    const threadgroup float2* ds_p = (const threadgroup float2*)(ds_smem4) + int(tid);\n"
+       << "    float2 s01 = ds_p[0] + ds_p[256];\n"
+       << "    float2 s23 = ds_p[512] + ds_p[768];\n"
+       << "    float2 s45 = ds_p[1024] + ds_p[1280];\n"
+       << "    float2 s67 = ds_p[1536] + ds_p[1792];\n"
+       << "    float2 sum = (s01 + s23) + (s45 + s67);\n";
+  }
+  ss << "    if (db_vec_ok) {\n"
+     << "      *(device " << db_vec_f << "*)(dBp + db_off) = first_bg ? sum : (db_prev + sum);\n"
+     << "    } else if (db_gr_ok) {\n"
+     << "      for (short j = 0; j < " << db_vec_n << "; ++j) {\n"
+     << "        int gc = db_gc + j;\n"
+     << "        if (gc < N) {\n"
+     << "          const long off = long(db_gr) * long(N) + gc;\n"
+     << "          if (first_bg) dBp[off] = sum[j]; else dBp[off] += sum[j];\n"
+     << "        }\n"
+     << "      }\n"
+     << "    }\n"
+     << "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+     << "  }\n"
+     << "  if (b_ok) {\n"
+     << "    store_frag_rows(dqf0, dQp, q0, 0, N, " << (direct_pack4 ? "ld" : "hd") << ", sc);\n"
+     << "    store_frag_rows(dqf1, dQp, q0, 16, N, " << (direct_pack4 ? "ld" : "hd") << ", sc);\n";
+  if (direct_pack4) {
+    ss << "    copy_tile_bf16_rows(dGatep, dGp, q0, 0, N, hd, ld, sc);\n"
+       << "    copy_tile_bf16_rows(dGatep, dGp, q0, 16, N, hd, ld, sc);\n";
+  }
+  ss << "  }\n"
+     << "}\n";
+  return ss.str();
+}
+
+// Backward dkv V5 fast16 (D=32):
+// mode::multiply on first K-half, log2-domain softmax (mk_l2 hoisted outside q0 loop),
+// bf16x4 biasT prefetch kept packed (saves 8 regs), double-buffered TG-staged L/D
+// in standalone mode (1 barrier/tile, k_active safe), float4 L loads in direct_pack4.
+std::string MakeBwdDkvV5Fast16Body(bool qkvg, bool batched, bool direct_pack4,
+                                   int dkv_warps, bool interleave_t) {
+  std::ostringstream ss;
+  if (batched) {
+    if (qkvg) {
+      ss << "const int " << ((direct_pack4 && !interleave_t) ? "T = QKVG_shape[0], " : "")
+         << "B = QKVG_shape[1], N = QKVG_shape[2], H = QKVG_shape[4];\n"
+         << "const int hd = H * 32; const int ld = 4 * hd;\n";
+    } else {
+      ss << "const int B = Q_shape[1], N = Q_shape[2], H = Q_shape[3];\n"
+         << "const int hd = H * 32; const int ld = hd;\n";
+    }
+  } else {
+    if (qkvg) {
+      ss << "const int B = QKVG_shape[0], N = QKVG_shape[1], H = QKVG_shape[3];\n"
+         << "const int hd = H * 32; const int ld = 4 * hd;\n";
+    } else {
+      ss << "const int B = Q_shape[0], N = Q_shape[1], H = Q_shape[2];\n"
+         << "const int hd = H * 32; const int ld = hd;\n";
+    }
+  }
+  ss << "const int h = int(threadgroup_position_in_grid.y);\n"
+     << "const ushort lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;\n";
+  if (direct_pack4) {
+    ss << "const int nq16 = (N + 15) / 16;\n";
+    if (batched && interleave_t) {
+      ss << "const int dkv_z = z_in_t - gz_dq_t;\n"
+         << "const int dkv_warp = (dkv_z * nq16 + int(threadgroup_position_in_grid.x)) * " << dkv_warps << " + int(sg);\n"
+         << "if (dkv_warp >= B * nq16) return;\n"
+         << "const int b = dkv_warp / nq16;\n"
+         << "const int k0 = (dkv_warp - b * nq16) * 16;\n"
+         << "const int t = t_grp;\n"
+         << "const int tb = t * B + b;\n"
+         << "const bool k_active = true;\n";
+    } else {
+      ss << "const int dkv_z = int(threadgroup_position_in_grid.z) - gz_dq;\n"
+         << "const int dkv_warp = (dkv_z * nq16 + int(threadgroup_position_in_grid.x)) * " << dkv_warps << " + int(sg);\n"
+         << "const int tb_total = " << (batched ? "(T * B)" : "B") << ";\n"
+         << "if (dkv_warp >= tb_total * nq16) return;\n"
+         << "const int tb = dkv_warp / nq16;\n"
+         << "const int k0 = (dkv_warp - tb * nq16) * 16;\n"
+         << "const bool k_active = true;\n";
+      if (batched) {
+        ss << "const int t = tb / B;\n"
+           << "const int b = tb - t * B;\n";
+      } else {
+        ss << "const int b = tb;\n";
+      }
+    }
+  } else {
+    if (batched) {
+      ss << "const int tb = int(threadgroup_position_in_grid.z);\n"
+         << "const int t = tb / B;\n"
+         << "const int b = tb - t * B;\n";
+    } else {
+      ss << "const int b = int(threadgroup_position_in_grid.z);\n"
+         << "const int tb = b;\n"
+         << "(void)B;\n";
+    }
+    ss << "const uint tid = uint(sg) * 32u + uint(lane);\n"
+       << "const int k_block = int(threadgroup_position_in_grid.x);\n"
+       << "const int k0 = (k_block * " << dkv_warps << " + int(sg)) * 16;\n"
+       << "const bool k_active = (k0 < N);\n";
+  }
+  ss << "const short2 sc = nax_coord(lane);\n"
+     << "const long bh_hd = long(tb) * long(N) * long(hd) + long(h) * 32;\n"
+     << "const long bhn_off = (long(tb) * H + long(h)) * long(N);\n";
+  if (qkvg) {
+    ss << "const long base_b = long(tb) * long(N) * long(ld) + long(h) * 32;\n"
+       << "const device bf16* Qp = QKVG + base_b;\n"
+       << "const device bf16* Kp = QKVG + base_b + hd;\n"
+       << "const device bf16* Vp = QKVG + base_b + 2 * hd;\n";
+  } else {
+    ss << "const device bf16* Qp = Q + bh_hd;\n"
+       << "const device bf16* Kp = K + bh_hd;\n"
+       << "const device bf16* Vp = V + bh_hd;\n";
+  }
+  ss << "const device bf16* Gp = G + bh_hd;\n";
+  if (direct_pack4) {
+    ss << "device bf16* dKp = dQKVG + base_b + hd;\n"
+       << "device bf16* dVp = dQKVG + base_b + 2 * hd;\n";
+  } else {
+    ss << "device bf16* dKp = dK + bh_hd; device bf16* dVp = dV + bh_hd;\n";
+  }
+  ss << "const auto Lp = L + bhn_off * 2; const auto Dp = D + bhn_off;\n";
+  if (batched) {
+    ss << "const long mt = (mask_shape[0] == 1) ? 0 : long(t);\n"
+       << "const long mb = (mask_shape[1] == 1) ? 0 : long(b);\n"
+       << "const auto mp = mask + (mt * long(mask_shape[1]) + mb) * long(N);\n"
+       << "const long bt = (biasT_shape[0] == 1) ? 0 : long(t);\n"
+       << "const auto btp = biasT + (bt * long(H) + long(h)) * long(N) * long(N);\n";
+  } else {
+    ss << "const long mb = (mask_shape[0] == 1) ? 0 : long(b);\n"
+       << "const auto mp = mask + mb * long(N);\n"
+       << "const auto btp = biasT + long(h) * long(N) * long(N);\n";
+  }
+  ss << "frag_bf16 kf0, vf0, kf1, vf1;\n"
+     << "const bool k_full = k_active && (k0 + 16 <= N);\n"
+     << "if (k_active) {\n"
+     << "  if (k_full) {\n"
+     << "    load_frag_vec(kf0, Kp, k0, 0, ld, sc); load_frag_vec(vf0, Vp, k0, 0, ld, sc);\n"
+     << "    load_frag_vec(kf1, Kp, k0, 16, ld, sc); load_frag_vec(vf1, Vp, k0, 16, ld, sc);\n"
+     << "  } else {\n"
+     << "    load_frag_rows(kf0, Kp, k0, 0, N, ld, sc); load_frag_rows(vf0, Vp, k0, 0, N, ld, sc);\n"
+     << "    load_frag_rows(kf1, Kp, k0, 16, N, ld, sc); load_frag_rows(vf1, Vp, k0, 16, N, ld, sc);\n"
+     << "  }\n"
+     << "}\n"
+     << "const int kr0 = k0 + sc.y, kr1 = kr0 + 8;\n"
+     << "const bool kr0ok = k_active && (kr0 < N), kr1ok = k_active && (kr1 < N);\n"
+     << "const float mk_l2[2] = {(kr0ok ? float(mp[kr0]) : -1.0e9f) * kLog2E, (kr1ok ? float(mp[kr1]) : -1.0e9f) * kLog2E};\n"
+     << "const auto btrow0 = btp + long(kr0ok ? kr0 : 0) * long(N);\n"
+     << "const auto btrow1 = btp + long(kr1ok ? kr1 : 0) * long(N);\n"
+     << "frag_f32 dkf0 = frag_f32(0.0f), dvf0 = frag_f32(0.0f), dkf1 = frag_f32(0.0f), dvf1 = frag_f32(0.0f);\n"
+     << "const bool n_aligned4 = ((N & 3) == 0);\n";
+  if (!direct_pack4) {
+    ss << "threadgroup float L_lm_s[2][32];\n"
+       << "threadgroup float L_li_s[2][32];\n"
+       << "threadgroup float D_s[2][32];\n"
+       << "int ld_buf = 0;\n"
+       << "if (tid < 32u) {\n"
+       << "  int cq = int(tid);\n"
+       << "  if (cq < N) { float2 lv = *(const device float2*)(Lp + 2 * cq); L_lm_s[0][tid] = to_lm_l2(lv.x); L_li_s[0][tid] = lv.y; D_s[0][tid] = Dp[cq]; }\n"
+       << "  else { L_lm_s[0][tid] = kLoL2; L_li_s[0][tid] = 0.0f; D_s[0][tid] = 0.0f; }\n"
+       << "}\n"
+       << "threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+  }
+  ss << "for (int q0 = 0; q0 < N; q0 += 32) {\n";
+  if (!direct_pack4) {
+    ss << "  const int q_next = q0 + 32;\n"
+       << "  if (q_next < N && tid < 32u) {\n"
+       << "    int cq = q_next + int(tid);\n"
+       << "    if (cq < N) { float2 lv = *(const device float2*)(Lp + 2 * cq); L_lm_s[ld_buf ^ 1][tid] = to_lm_l2(lv.x); L_li_s[ld_buf ^ 1][tid] = lv.y; D_s[ld_buf ^ 1][tid] = Dp[cq]; }\n"
+       << "    else { L_lm_s[ld_buf ^ 1][tid] = kLoL2; L_li_s[ld_buf ^ 1][tid] = 0.0f; D_s[ld_buf ^ 1][tid] = 0.0f; }\n"
+       << "  }\n"
+       << "  if (k_active) {\n";
+  }
+  ss << "  const bool q_full = (q0 + 32 <= N);\n"
+     << "  frag_bf16 q00, q10, g00, g10, q01, q11, g01, g11;\n"
+     << "  if (q_full) {\n"
+     << "    load_frag_vec(q00, Qp, q0, 0, ld, sc); load_frag_vec(q10, Qp, q0 + 16, 0, ld, sc);\n"
+     << "    load_frag_vec(q01, Qp, q0, 16, ld, sc); load_frag_vec(q11, Qp, q0 + 16, 16, ld, sc);\n"
+     << "  } else {\n"
+     << "    load_frag_rows(q00, Qp, q0, 0, N, ld, sc); load_frag_rows(q10, Qp, q0 + 16, 0, N, ld, sc);\n"
+     << "    load_frag_rows(q01, Qp, q0, 16, N, ld, sc); load_frag_rows(q11, Qp, q0 + 16, 16, N, ld, sc);\n"
+     << "  }\n"
+     << "  frag_f32 st0, st1;\n"
+     << "  nax_mma_16x32x16_mul<true>(st0, st1, kf0, q00, q10);\n"
+     << "  nax_mma_16x32x16<true>(st0, st1, kf1, q01, q11);\n"
+     << "  if (q_full) {\n"
+     << "    load_frag_vec(g00, Gp, q0, 0, hd, sc); load_frag_vec(g10, Gp, q0 + 16, 0, hd, sc);\n"
+     << "    load_frag_vec(g01, Gp, q0, 16, hd, sc); load_frag_vec(g11, Gp, q0 + 16, 16, hd, sc);\n"
+     << "  } else {\n"
+     << "    load_frag_rows(g00, Gp, q0, 0, N, hd, sc); load_frag_rows(g10, Gp, q0 + 16, 0, N, hd, sc);\n"
+     << "    load_frag_rows(g01, Gp, q0, 16, N, hd, sc); load_frag_rows(g11, Gp, q0 + 16, 16, N, hd, sc);\n"
+     << "  }\n"
+     << "  const int c0b = q0 + sc.x, c1b = c0b + 16;\n"
+     << "  bf16x4 bt00, bt10, bt01, bt11;\n"
+     << "  if (k_full && q_full && n_aligned4) {\n"
+     << "    bt00 = *(const device bf16x4*)(btrow0 + c0b);\n"
+     << "    bt10 = *(const device bf16x4*)(btrow1 + c0b);\n"
+     << "    bt01 = *(const device bf16x4*)(btrow0 + c1b);\n"
+     << "    bt11 = *(const device bf16x4*)(btrow1 + c1b);\n"
+     << "  }\n"
+     << "  frag_f32 dpt0, dpt1;\n"
+     << "  nax_mma_16x32x16_mul<true>(dpt0, dpt1, vf0, g00, g10);\n"
+     << "  nax_mma_16x32x16<true>(dpt0, dpt1, vf1, g01, g11);\n"
+     << "  frag_bf16 pt0, pt1, dst0, dst1;\n"
+     << "  if (k_full && q_full) {\n"
+     << "    float lm0[4], li0[4], d0[4], lm1[4], li1[4], d1[4];\n";
+  if (!direct_pack4) {
+    ss << "    #pragma unroll\n"
+       << "    for (short j = 0; j < 4; ++j) {\n"
+       << "      int l0 = sc.x + j, l1 = l0 + 16;\n"
+       << "      lm0[j] = L_lm_s[ld_buf][l0]; li0[j] = L_li_s[ld_buf][l0]; d0[j] = D_s[ld_buf][l0];\n"
+       << "      lm1[j] = L_lm_s[ld_buf][l1]; li1[j] = L_li_s[ld_buf][l1]; d1[j] = D_s[ld_buf][l1];\n"
+       << "    }\n";
+  } else {
+    ss << "    const float4 lv0a = *(const device float4*)(Lp + 2 * c0b);\n"
+       << "    const float4 lv0b = *(const device float4*)(Lp + 2 * c0b + 4);\n"
+       << "    const float4 lv1a = *(const device float4*)(Lp + 2 * c1b);\n"
+       << "    const float4 lv1b = *(const device float4*)(Lp + 2 * c1b + 4);\n"
+       << "    lm0[0] = to_lm_l2(lv0a.x); li0[0] = lv0a.y; lm0[1] = to_lm_l2(lv0a.z); li0[1] = lv0a.w;\n"
+       << "    lm0[2] = to_lm_l2(lv0b.x); li0[2] = lv0b.y; lm0[3] = to_lm_l2(lv0b.z); li0[3] = lv0b.w;\n"
+       << "    lm1[0] = to_lm_l2(lv1a.x); li1[0] = lv1a.y; lm1[1] = to_lm_l2(lv1a.z); li1[1] = lv1a.w;\n"
+       << "    lm1[2] = to_lm_l2(lv1b.x); li1[2] = lv1b.y; lm1[3] = to_lm_l2(lv1b.z); li1[3] = lv1b.w;\n"
+       << "    if (n_aligned4) {\n"
+       << "      const float4 dv0 = *(const device float4*)(Dp + c0b);\n"
+       << "      const float4 dv1 = *(const device float4*)(Dp + c1b);\n"
+       << "      #pragma unroll\n"
+       << "      for (short j = 0; j < 4; ++j) { d0[j] = dv0[j]; d1[j] = dv1[j]; }\n"
+       << "    } else {\n"
+       << "      #pragma unroll\n"
+       << "      for (short j = 0; j < 4; ++j) { d0[j] = Dp[c0b + j]; d1[j] = Dp[c1b + j]; }\n"
+       << "    }\n";
+  }
+  ss << "    if (!n_aligned4) {\n"
+     << "      #pragma unroll\n"
+     << "      for (short j = 0; j < 4; ++j) {\n"
+     << "        bt00[j] = btrow0[c0b + j]; bt10[j] = btrow1[c0b + j];\n"
+     << "        bt01[j] = btrow0[c1b + j]; bt11[j] = btrow1[c1b + j];\n"
+     << "      }\n"
+     << "    }\n"
+     << "    #pragma unroll\n"
+     << "    for (short i = 0; i < 2; ++i) {\n"
+     << "      float mki = mk_l2[i];\n"
+     << "      #pragma unroll\n"
+     << "      for (short j = 0; j < 4; ++j) {\n"
+     << "        if (li0[j] > 0.0f) {\n"
+     << "          float bv = float((i == 0) ? bt00[j] : bt10[j]);\n"
+     << "          float z = fma(st0[i * 4 + j], kLog2E, fma(bv, kLog2E, mki));\n"
+     << "          float c = clamp(z, kLoL2, kHiL2);\n"
+     << "          float cd = (z > kLoL2 && z < kHiL2) ? 1.0f : ((z == kLoL2 || z == kHiL2) ? 0.5f : 0.0f);\n"
+     << "          float p = fast::exp2(c - lm0[j]) * li0[j];\n"
+     << "          pt0[i * 4 + j] = bf16(p); dst0[i * 4 + j] = bf16(p * (dpt0[i * 4 + j] - d0[j]) * cd);\n"
+     << "        } else { pt0[i * 4 + j] = bf16(0.0f); dst0[i * 4 + j] = bf16(0.0f); }\n"
+     << "        if (li1[j] > 0.0f) {\n"
+     << "          float bv = float((i == 0) ? bt01[j] : bt11[j]);\n"
+     << "          float z = fma(st1[i * 4 + j], kLog2E, fma(bv, kLog2E, mki));\n"
+     << "          float c = clamp(z, kLoL2, kHiL2);\n"
+     << "          float cd = (z > kLoL2 && z < kHiL2) ? 1.0f : ((z == kLoL2 || z == kHiL2) ? 0.5f : 0.0f);\n"
+     << "          float p = fast::exp2(c - lm1[j]) * li1[j];\n"
+     << "          pt1[i * 4 + j] = bf16(p); dst1[i * 4 + j] = bf16(p * (dpt1[i * 4 + j] - d1[j]) * cd);\n"
+     << "        } else { pt1[i * 4 + j] = bf16(0.0f); dst1[i * 4 + j] = bf16(0.0f); }\n"
+     << "      }\n"
+     << "    }\n"
+     << "  } else {\n"
+     << "    float lm0[4], li0[4], d0[4], lm1[4], li1[4], d1[4];\n";
+  if (!direct_pack4) {
+    ss << "    #pragma unroll\n"
+       << "    for (short j = 0; j < 4; ++j) {\n"
+       << "      int l0 = sc.x + j, l1 = l0 + 16;\n"
+       << "      lm0[j] = L_lm_s[ld_buf][l0]; li0[j] = L_li_s[ld_buf][l0]; d0[j] = D_s[ld_buf][l0];\n"
+       << "      lm1[j] = L_lm_s[ld_buf][l1]; li1[j] = L_li_s[ld_buf][l1]; d1[j] = D_s[ld_buf][l1];\n"
+       << "    }\n";
+  } else {
+    ss << "    #pragma unroll\n"
+       << "    for (short j = 0; j < 4; ++j) {\n"
+       << "      int cq0 = q0 + sc.x + j, cq1 = cq0 + 16;\n"
+       << "      if (cq0 < N) { float2 lv0 = *(const device float2*)(Lp + 2 * cq0); lm0[j] = to_lm_l2(lv0.x); li0[j] = lv0.y; d0[j] = Dp[cq0]; }\n"
+       << "      else { lm0[j] = kLoL2; li0[j] = 0.0f; d0[j] = 0.0f; }\n"
+       << "      if (cq1 < N) { float2 lv1 = *(const device float2*)(Lp + 2 * cq1); lm1[j] = to_lm_l2(lv1.x); li1[j] = lv1.y; d1[j] = Dp[cq1]; }\n"
+       << "      else { lm1[j] = kLoL2; li1[j] = 0.0f; d1[j] = 0.0f; }\n"
+       << "    }\n";
+  }
+  ss << "    #pragma unroll\n"
+     << "    for (short i = 0; i < 2; ++i) {\n"
+     << "      bool kok = (i == 0) ? kr0ok : kr1ok; float mki = mk_l2[i];\n"
+     << "      const auto btrow = (i == 0) ? btrow0 : btrow1;\n"
+     << "      #pragma unroll\n"
+     << "      for (short j = 0; j < 4; ++j) {\n"
+     << "        int cq0 = q0 + sc.x + j, cq1 = cq0 + 16;\n"
+     << "        if (kok && cq0 < N && li0[j] > 0.0f) {\n"
+     << "          float z = fma(st0[i * 4 + j], kLog2E, fma(float(btrow[cq0]), kLog2E, mki));\n"
+     << "          float c = clamp(z, kLoL2, kHiL2);\n"
+     << "          float cd = (z > kLoL2 && z < kHiL2) ? 1.0f : ((z == kLoL2 || z == kHiL2) ? 0.5f : 0.0f);\n"
+     << "          float p = fast::exp2(c - lm0[j]) * li0[j];\n"
+     << "          pt0[i * 4 + j] = bf16(p); dst0[i * 4 + j] = bf16(p * (dpt0[i * 4 + j] - d0[j]) * cd);\n"
+     << "        } else { pt0[i * 4 + j] = bf16(0.0f); dst0[i * 4 + j] = bf16(0.0f); }\n"
+     << "        if (kok && cq1 < N && li1[j] > 0.0f) {\n"
+     << "          float z = fma(st1[i * 4 + j], kLog2E, fma(float(btrow[cq1]), kLog2E, mki));\n"
+     << "          float c = clamp(z, kLoL2, kHiL2);\n"
+     << "          float cd = (z > kLoL2 && z < kHiL2) ? 1.0f : ((z == kLoL2 || z == kHiL2) ? 0.5f : 0.0f);\n"
+     << "          float p = fast::exp2(c - lm1[j]) * li1[j];\n"
+     << "          pt1[i * 4 + j] = bf16(p); dst1[i * 4 + j] = bf16(p * (dpt1[i * 4 + j] - d1[j]) * cd);\n"
+     << "        } else { pt1[i * 4 + j] = bf16(0.0f); dst1[i * 4 + j] = bf16(0.0f); }\n"
+     << "      }\n"
+     << "    }\n"
+     << "  }\n"
+     << "  nax_mma_16x32x16<false>(dvf0, dvf1, pt0, g00, g01); nax_mma_16x32x16<false>(dvf0, dvf1, pt1, g10, g11);\n"
+     << "  nax_mma_16x32x16<false>(dkf0, dkf1, dst0, q00, q01); nax_mma_16x32x16<false>(dkf0, dkf1, dst1, q10, q11);\n";
+  if (!direct_pack4) {
+    ss << "  }\n"
+       << "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+       << "  ld_buf ^= 1;\n";
+  }
+  ss << "}\n"
+     << "if (k_active) {\n"
+     << "  store_frag_rows(dkf0, dKp, k0, 0, N, " << (direct_pack4 ? "ld" : "hd") << ", sc);\n"
+     << "  store_frag_rows(dvf0, dVp, k0, 0, N, " << (direct_pack4 ? "ld" : "hd") << ", sc);\n"
+     << "  store_frag_rows(dkf1, dKp, k0, 16, N, " << (direct_pack4 ? "ld" : "hd") << ", sc);\n"
+     << "  store_frag_rows(dvf1, dVp, k0, 16, N, " << (direct_pack4 ? "ld" : "hd") << ", sc);\n"
+     << "}\n";
+  return ss.str();
+}
+
+std::string MakeNaxDirectPack4V5Fast16Body(int bg_warps, bool batched, bool interleave_t) {
+  const int smem_vec4s = (bg_warps * 512) / 4;
+  std::ostringstream ss;
+  ss << "threadgroup float4 ds_smem4[" << smem_vec4s << "];\n";
+  if (batched && interleave_t) {
+    ss << "const int B_top = QKVG_shape[1];\n"
+       << "const int gz_dkv_t = (B_top + " << (bg_warps - 1) << ") / " << bg_warps << ";\n"
+       << "const int gz_dq_t = int(SLABS);\n"
+       << "const int gz_per_t = gz_dq_t + gz_dkv_t;\n"
+       << "const int tg_z_top = int(threadgroup_position_in_grid.z);\n"
+       << "const int t_grp = tg_z_top / gz_per_t;\n"
+       << "const int z_in_t = tg_z_top - t_grp * gz_per_t;\n"
+       << "if (z_in_t < gz_dq_t) {\n"
+       << MakeBwdDqV5Fast16Body(/*qkvg=*/true, bg_warps, /*batched=*/true,
+                               /*direct_pack4=*/true, /*fuse_drow=*/false,
+                               /*emit_smem_decl=*/false, /*interleave_t=*/true)
+       << "} else {\n"
+       << MakeBwdDkvV5Fast16Body(/*qkvg=*/true, /*batched=*/true,
+                                /*direct_pack4=*/true, bg_warps,
+                                /*interleave_t=*/true)
+       << "}\n";
+    return ss.str();
+  }
+  if (batched) {
+    ss << "const int T_top = QKVG_shape[0];\n";
+  }
+  ss << "const int gz_dq = " << (batched ? "(T_top * int(SLABS))" : "int(SLABS)") << ";\n"
+     << "const int tg_z_top = int(threadgroup_position_in_grid.z);\n"
+     << "if (tg_z_top < gz_dq) {\n"
+     << MakeBwdDqV5Fast16Body(/*qkvg=*/true, bg_warps, batched,
+                             /*direct_pack4=*/true, /*fuse_drow=*/false,
+                             /*emit_smem_decl=*/false, /*interleave_t=*/false)
+     << "} else {\n"
+     << MakeBwdDkvV5Fast16Body(/*qkvg=*/true, batched,
+                              /*direct_pack4=*/true, bg_warps,
+                              /*interleave_t=*/false)
+     << "}\n";
+  return ss.str();
+}
+
+// ----------------------------------------------------------------------------
+// Wave 5 tensor32 backend (METALJAX_FLASH_V5_MMA=tensor32):
+// Zero-layout-assumption Metal 4 MPP matmul2d_descriptor(16, 32, 32) directly
+// on device/threadgroup metal::tensor views (single K=32 op.run per dot product).
+// ----------------------------------------------------------------------------
+
+std::string MakeFwdV5Tensor32Body(bool qkvg, bool batched) {
+  std::ostringstream ss;
+  if (batched) {
+    if (qkvg) {
+      ss << "const int B = QKVG_shape[1], N = QKVG_shape[2], H = QKVG_shape[4];\n"
+         << "const int hd = H * 32; const int ld = 4 * hd;\n";
+    } else {
+      ss << "const int B = Q_shape[1], N = Q_shape[2], H = Q_shape[3];\n"
+         << "const int hd = H * 32; const int ld = hd;\n";
+    }
+    ss << "const int tb = int(threadgroup_position_in_grid.z);\n"
+       << "const int t = tb / B;\n"
+       << "const int b = tb - t * B;\n";
+  } else {
+    if (qkvg) {
+      ss << "const int N = QKVG_shape[1], H = QKVG_shape[3];\n"
+         << "const int hd = H * 32; const int ld = 4 * hd;\n";
+    } else {
+      ss << "const int N = Q_shape[1], H = Q_shape[2];\n"
+         << "const int hd = H * 32; const int ld = hd;\n";
+    }
+    ss << "const int b = int(threadgroup_position_in_grid.z);\n"
+       << "const int tb = b;\n";
+  }
+  ss << "const int h = int(threadgroup_position_in_grid.y);\n"
+     << "const int q_block = int(threadgroup_position_in_grid.x);\n"
+     << "const ushort lane = thread_index_in_simdgroup;\n"
+     << "const ushort sg = simdgroup_index_in_threadgroup;\n"
+     << "const int q0 = (q_block * " << kFwdWarps << " + int(sg)) * 16;\n"
+     << "if (q0 >= N) return;\n"
+     << "const bool q_full = (q0 + 16 <= N);\n";
+  if (qkvg) {
+    ss << "const long tb_base = long(tb) * long(N) * long(ld);\n"
+       << "mat_dev_bf16 tQ_all((device bfloat*)(QKVG + tb_base), metal::dextents<int, 2>(ld, N));\n"
+       << "mat_dev_bf16 tK_all((device bfloat*)(QKVG + tb_base), metal::dextents<int, 2>(ld, N));\n"
+       << "mat_dev_bf16 tV_all((device bfloat*)(QKVG + tb_base), metal::dextents<int, 2>(ld, N));\n"
+       << "const int q_col = h * 32, k_col = hd + h * 32, v_col = 2 * hd + h * 32;\n"
+       << "const device bf16* Gatep = QKVG + tb_base + 3 * hd + long(h) * 32;\n";
+    if (batched) {
+      ss << "const long gt = (gb_shape[0] == 1) ? 0 : long(t);\n"
+         << "const device bf16* gbp = gb + (gt * long(H) + long(h)) * 32;\n";
+    } else {
+      ss << "const device bf16* gbp = gb + long(h) * 32;\n";
+    }
+    ss << "device bf16* Yp = Y + long(tb) * long(N) * long(hd) + long(h) * 32;\n";
+  } else {
+    ss << "const long tb_base = long(tb) * long(N) * long(ld);\n"
+       << "mat_dev_bf16 tQ_all((device bfloat*)(Q + tb_base), metal::dextents<int, 2>(ld, N));\n"
+       << "mat_dev_bf16 tK_all((device bfloat*)(K + tb_base), metal::dextents<int, 2>(ld, N));\n"
+       << "mat_dev_bf16 tV_all((device bfloat*)(V + tb_base), metal::dextents<int, 2>(ld, N));\n"
+       << "const int q_col = h * 32, k_col = h * 32, v_col = h * 32;\n"
+       << "device bf16* Yp = Y + tb_base + long(h) * 32;\n";
+  }
+  ss << "device float* Lp = L + (long(tb) * H + long(h)) * long(N) * 2;\n";
+  if (batched) {
+    ss << "const long mt = (mask_shape[0] == 1) ? 0 : long(t);\n"
+       << "const long mb = (mask_shape[1] == 1) ? 0 : long(b);\n"
+       << "const auto mp = mask + (mt * long(mask_shape[1]) + mb) * long(N);\n"
+       << "const long bt = (bias_shape[0] == 1) ? 0 : long(t);\n"
+       << "const auto bp = bias + (bt * long(H) + long(h)) * long(N) * long(N);\n";
+  } else {
+    ss << "const long mb = (mask_shape[0] == 1) ? 0 : long(b);\n"
+       << "const auto mp = mask + mb * long(N);\n"
+       << "const auto bp = bias + long(h) * long(N) * long(N);\n";
+  }
+  ss << "threadgroup bfloat P_s[" << kFwdWarps << " * 512];\n"
+     << "threadgroup float rm_s[" << kFwdWarps << "][2][16];\n"
+     << "threadgroup float rl_s[" << kFwdWarps << "][2][16];\n"
+     << "threadgroup float alpha_s[" << kFwdWarps << "][16];\n"
+     << "threadgroup bfloat* P_sg = P_s + int(sg) * 512;\n"
+     << "mat_tg_bf16 tP_tg(P_sg, metal::dextents<int, 2>(32, 16));\n"
+     << "int m_cur = 0, rl_cur = 0;\n"
+     << "if (lane < 16u) { rm_s[sg][0][lane] = -INFINITY; rl_s[sg][0][lane] = 0.0f; }\n"
+     << "simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+     << "constexpr auto desc_s = mpp::tensor_ops::matmul2d_descriptor(\n"
+     << "    16, 32, 32, false, true, true,\n"
+     << "    mpp::tensor_ops::matmul2d_descriptor::mode::multiply);\n"
+     << "constexpr auto desc_pv = mpp::tensor_ops::matmul2d_descriptor(\n"
+     << "    16, 32, 32, false, false, true,\n"
+     << "    mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);\n"
+     << "mpp::tensor_ops::matmul2d<desc_s, metal::execution_simdgroup> op_s;\n"
+     << "mpp::tensor_ops::matmul2d<desc_pv, metal::execution_simdgroup> op_pv;\n"
+     << "auto ct_q = op_s.get_left_input_cooperative_tensor<bfloat, bfloat, float>();\n"
+     << "if (q_full) {\n"
+     << "  auto tQ = tQ_all.slice<32, 16>(q_col, q0);\n"
+     << "  ct_q.load(tQ);\n"
+     << "}\n"
+     << "auto ct_o = op_pv.get_destination_cooperative_tensor<decltype(tP_tg), decltype(tV_all), float>();\n"
+     << "#pragma unroll\n"
+     << "for (uint16_t i = 0; i < ct_o.get_capacity(); ++i) {\n"
+     << "  if (ct_o.is_valid_element(i)) ct_o[i] = 0.0f;\n"
+     << "}\n"
+     << "for (int k0 = 0; k0 < N; k0 += 32) {\n"
+     << "  const bool k_full = (k0 + 32 <= N);\n"
+     << "  auto ct_s = op_s.get_destination_cooperative_tensor<decltype(tQ_all), decltype(tK_all), float>();\n"
+     << "  if (q_full && k_full) {\n"
+     << "    auto tK = tK_all.slice<32, 32>(k_col, k0);\n"
+     << "    op_s.run(ct_q, tK, ct_s);\n"
+     << "  } else if (q_full) {\n"
+     << "    auto tK = tK_all.slice(k_col, k0);\n"
+     << "    op_s.run(ct_q, tK, ct_s);\n"
+     << "  } else {\n"
+     << "    auto tQ = tQ_all.slice(q_col, q0);\n"
+     << "    auto tK = tK_all.slice(k_col, k0);\n"
+     << "    op_s.run(tQ, tK, ct_s);\n"
+     << "  }\n"
+     << "  if (q_full && k_full) {\n"
+     << "    #pragma unroll\n"
+     << "    for (uint16_t i = 0; i < ct_s.get_capacity(); ++i) {\n"
+     << "      if (ct_s.is_valid_element(i)) {\n"
+     << "        auto ids = ct_s.get_multidimensional_index(i);\n"
+     << "        int lc = int(ids[0]), lr = int(ids[1]);\n"
+     << "        float mv = float(mp[k0 + lc]) * kLog2E;\n"
+     << "        float bv = float(bp[long(q0 + lr) * long(N) + long(k0 + lc)]);\n"
+     << "        ct_s[i] = clamp(fma(ct_s[i], kLog2E, fma(bv, kLog2E, mv)), kLoL2, kHiL2);\n"
+     << "      }\n"
+     << "    }\n"
+     << "  } else {\n"
+     << "    #pragma unroll\n"
+     << "    for (uint16_t i = 0; i < ct_s.get_capacity(); ++i) {\n"
+     << "      if (ct_s.is_valid_element(i)) {\n"
+     << "        auto ids = ct_s.get_multidimensional_index(i);\n"
+     << "        int lc = int(ids[0]), lr = int(ids[1]);\n"
+     << "        int gr = q0 + lr, gc = k0 + lc;\n"
+     << "        if (gr < N && gc < N) {\n"
+     << "          float mv = float(mp[gc]) * kLog2E;\n"
+     << "          float bv = float(bp[long(gr) * long(N) + long(gc)]);\n"
+     << "          ct_s[i] = clamp(fma(ct_s[i], kLog2E, fma(bv, kLog2E, mv)), kLoL2, kHiL2);\n"
+     << "        } else {\n"
+     << "          ct_s[i] = -INFINITY;\n"
+     << "        }\n"
+     << "      }\n"
+     << "    }\n"
+     << "  }\n"
+     << "  auto ct_rmax = op_s.get_row_reduction_destination_cooperative_tensor<decltype(tQ_all), decltype(tK_all), float>();\n"
+     << "  mpp::tensor_ops::reduce_rows(ct_s, ct_rmax, mpp::tensor_ops::reduction_operation::max, -INFINITY);\n"
+     << "  #pragma unroll\n"
+     << "  for (uint16_t i = 0; i < ct_rmax.get_capacity(); ++i) {\n"
+     << "    if (ct_rmax.is_valid_element(i)) {\n"
+     << "      int r = int(ct_rmax.get_multidimensional_index(i)[0]);\n"
+     << "      float m_old = rm_s[sg][m_cur][r];\n"
+     << "      float m_new = max(m_old, ct_rmax[i]);\n"
+     << "      rm_s[sg][m_cur ^ 1][r] = m_new;\n"
+     << "      alpha_s[sg][r] = (isinf(m_new) || isinf(m_old)) ? 0.0f : fast::exp2(m_old - m_new);\n"
+     << "    }\n"
+     << "  }\n"
+     << "  simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+     << "  m_cur ^= 1;\n"
+     << "  #pragma unroll\n"
+     << "  for (uint16_t i = 0; i < ct_s.get_capacity(); ++i) {\n"
+     << "    if (ct_s.is_valid_element(i)) {\n"
+     << "      auto ids = ct_s.get_multidimensional_index(i);\n"
+     << "      int lc = int(ids[0]), lr = int(ids[1]);\n"
+     << "      float mi = rm_s[sg][m_cur][lr];\n"
+     << "      float sv = ct_s[i];\n"
+     << "      float e = (isinf(mi) || isinf(sv)) ? 0.0f : fast::exp2(sv - mi);\n"
+     << "      ct_s[i] = e;\n"
+     << "      P_sg[lr * 32 + lc] = bfloat(e);\n"
+     << "    }\n"
+     << "  }\n"
+     << "  auto ct_rsum = op_s.get_row_reduction_destination_cooperative_tensor<decltype(tQ_all), decltype(tK_all), float>();\n"
+     << "  mpp::tensor_ops::reduce_rows(ct_s, ct_rsum, mpp::tensor_ops::reduction_operation::sum, 0.0f);\n"
+     << "  #pragma unroll\n"
+     << "  for (uint16_t i = 0; i < ct_rsum.get_capacity(); ++i) {\n"
+     << "    if (ct_rsum.is_valid_element(i)) {\n"
+     << "      int r = int(ct_rsum.get_multidimensional_index(i)[0]);\n"
+     << "      rl_s[sg][rl_cur ^ 1][r] = rl_s[sg][rl_cur][r] * alpha_s[sg][r] + ct_rsum[i];\n"
+     << "    }\n"
+     << "  }\n"
+     << "  #pragma unroll\n"
+     << "  for (uint16_t i = 0; i < ct_o.get_capacity(); ++i) {\n"
+     << "    if (ct_o.is_valid_element(i)) {\n"
+     << "      int lr = int(ct_o.get_multidimensional_index(i)[1]);\n"
+     << "      ct_o[i] *= alpha_s[sg][lr];\n"
+     << "    }\n"
+     << "  }\n"
+     << "  simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+     << "  rl_cur ^= 1;\n"
+     << "  if (k_full) {\n"
+     << "    auto tV = tV_all.slice<32, 32>(v_col, k0);\n"
+     << "    op_pv.run(tP_tg, tV, ct_o);\n"
+     << "  } else {\n"
+     << "    auto tV = tV_all.slice(v_col, k0);\n"
+     << "    op_pv.run(tP_tg, tV, ct_o);\n"
+     << "  }\n"
+     << "}\n"
+     << "if (lane < 16u && q0 + int(lane) < N) {\n"
+     << "  float rl = rl_s[sg][rl_cur][lane];\n"
+     << "  float rm = rm_s[sg][m_cur][lane];\n"
+     << "  int r = q0 + int(lane);\n"
+     << "  Lp[2 * r] = (rl > 0.0f) ? from_lm_l2(rm) : -INFINITY;\n"
+     << "  Lp[2 * r + 1] = (rl > 0.0f) ? (1.0f / rl) : 0.0f;\n"
+     << "}\n"
+     << "#pragma unroll\n"
+     << "for (uint16_t i = 0; i < ct_o.get_capacity(); ++i) {\n"
+     << "  if (ct_o.is_valid_element(i)) {\n"
+     << "    auto ids = ct_o.get_multidimensional_index(i);\n"
+     << "    int d = int(ids[0]), lr = int(ids[1]);\n"
+     << "    int r = q0 + lr;\n"
+     << "    if (r < N) {\n"
+     << "      float rl = rl_s[sg][rl_cur][lr];\n"
+     << "      float inv = (rl > 0.0f) ? (1.0f / rl) : 0.0f;\n"
+     << "      float v = ct_o[i] * inv;\n";
+  if (qkvg) {
+    ss << "      v *= fast_sigmoid(float(Gatep[long(r) * ld + d]) + float(gbp[d]));\n";
+  }
+  ss << "      Yp[long(r) * hd + d] = bf16(v);\n"
+     << "    }\n"
+     << "  }\n"
+     << "}\n";
+  return ss.str();
+}
+
+// Backward dq_on2 V5 tensor32 (D=32, single-call matmul2d_descriptor(16, 32, 32)).
+std::string MakeBwdDqV5Tensor32Body(bool qkvg, int bg_warps, bool batched,
+                                    bool direct_pack4, bool fuse_drow,
+                                    bool emit_smem_decl, bool interleave_t) {
+  const bool use_vec4 = (bg_warps == 4);
+  const char* db_vec_f = use_vec4 ? "float4" : "float2";
+  const int db_vec_n = use_vec4 ? 4 : 2;
+  const int smem_vec4s = (bg_warps * 512) / 4;
+  std::ostringstream ss;
+  if (batched) {
+    if (qkvg) {
+      ss << "const int T = QKVG_shape[0], B = QKVG_shape[1], N = QKVG_shape[2], H = QKVG_shape[4];\n"
+         << "const int hd = H * 32; const int ld = 4 * hd;\n";
+    } else {
+      ss << "const int T = Q_shape[0], B = Q_shape[1], N = Q_shape[2], H = Q_shape[3];\n"
+         << "const int hd = H * 32; const int ld = hd;\n";
+    }
+    ss << "(void)T;\n";
+  } else {
+    if (qkvg) {
+      ss << "const int B = QKVG_shape[0], N = QKVG_shape[1], H = QKVG_shape[3];\n"
+         << "const int hd = H * 32; const int ld = 4 * hd;\n";
+    } else {
+      ss << "const int B = Q_shape[0], N = Q_shape[1], H = Q_shape[2];\n"
+         << "const int hd = H * 32; const int ld = hd;\n";
+    }
+  }
+  ss << "const int q0 = int(threadgroup_position_in_grid.x) * 16;\n"
+     << "const int h = int(threadgroup_position_in_grid.y);\n";
+  if (!interleave_t) {
+    ss << "const int z_id = int(threadgroup_position_in_grid.z);\n";
+  }
+  ss << "const ushort lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;\n"
+     << "const uint tid = uint(sg) * 32u + uint(lane);\n"
+     << "const short2 sc = nax_coord(lane);\n"
+     << "const long nbg = (long(B) + " << (bg_warps - 1) << ") / " << bg_warps << ";\n"
+     << "const long S = long(SLABS);\n";
+  if (batched) {
+    if (interleave_t) {
+      ss << "const int t = t_grp;\n"
+         << "const int slab = z_in_t;\n";
+    } else {
+      ss << "const int t = z_id / int(S);\n"
+         << "const int slab = z_id - t * int(S);\n";
+    }
+    ss << "const long bt = (bias_shape[0] == 1) ? 0 : long(t);\n"
+       << "const auto bp = bias + (bt * long(H) + long(h)) * long(N) * long(N);\n"
+       << "device float* dBp = dBslab + ((long(t) * S + long(slab)) * long(H) + long(h)) * long(N) * long(N);\n";
+  } else {
+    ss << "const int slab = z_id;\n"
+       << "const auto bp = bias + long(h) * long(N) * long(N);\n"
+       << "device float* dBp = dBslab + (long(slab) * long(H) + long(h)) * long(N) * long(N);\n";
+  }
+  ss << "const int bg_begin = int((long(slab) * nbg) / S);\n"
+     << "const int bg_end = int(((long(slab) + 1) * nbg) / S);\n"
+     << "const bool q_full = (q0 + 16 <= N);\n"
+     << "const bool n_aligned4 = ((N & 3) == 0);\n"
+     << "const bool db_align_ok = " << (use_vec4 ? "n_aligned4" : "((N & 1) == 0)") << ";\n"
+     << "const int smem_base4 = int(sg) * 128;\n"
+     << "const int db_row_l = " << (use_vec4 ? "int(tid >> 3)" : "int(tid >> 4)") << ";\n"
+     << "const int db_col_l = " << (use_vec4 ? "int(tid & 7u) * 4" : "int(tid & 15u) * 2") << ";\n"
+     << "const int db_gr = q0 + db_row_l;\n"
+     << "const bool db_gr_ok = (db_gr < N);\n";
+  if (emit_smem_decl) {
+    ss << "threadgroup float4 ds_smem4[" << smem_vec4s << "];\n"
+       << "threadgroup bfloat ds_bf16_s[" << (bg_warps * 512) << "];\n";
+  }
+  ss << "threadgroup float* ds_f_sg = (threadgroup float*)ds_smem4 + int(sg) * 512;\n"
+     << "threadgroup bfloat* ds_bf_sg = ds_bf16_s + int(sg) * 512;\n"
+     << "mat_tg_bf16 tDs_tg(ds_bf_sg, metal::dextents<int, 2>(32, 16));\n"
+     << "constexpr auto desc_s = mpp::tensor_ops::matmul2d_descriptor(\n"
+     << "    16, 32, 32, false, true, true,\n"
+     << "    mpp::tensor_ops::matmul2d_descriptor::mode::multiply);\n"
+     << "constexpr auto desc_dq = mpp::tensor_ops::matmul2d_descriptor(\n"
+     << "    16, 32, 32, false, false, true,\n"
+     << "    mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);\n"
+     << "mpp::tensor_ops::matmul2d<desc_s, metal::execution_simdgroup> op_s;\n"
+     << "mpp::tensor_ops::matmul2d<desc_dq, metal::execution_simdgroup> op_dq;\n"
+     << "for (int bg = bg_begin; bg < bg_end; ++bg) {\n"
+     << "  const bool first_bg = (bg == bg_begin);\n"
+     << "  const int b = bg * " << bg_warps << " + int(sg);\n"
+     << "  const bool b_ok = (b < B);\n"
+     << "  const int b_clamped = b_ok ? b : 0;\n"
+     << (batched ? "  const long tb = long(t) * long(B) + long(b_clamped);\n" : "  const long tb = long(b_clamped);\n")
+     << "  const long tb_hd = tb * long(N) * long(hd);\n"
+     << "  const long bh_hd = tb_hd + long(h) * 32;\n"
+     << "  const long bhn_off = (tb * H + long(h)) * long(N);\n";
+  if (qkvg) {
+    ss << "  const long tb_ld = tb * long(N) * long(ld);\n"
+       << "  const long base_b = tb_ld + long(h) * 32;\n"
+       << "  mat_dev_bf16 tQ_all((device bfloat*)(QKVG + tb_ld), metal::dextents<int, 2>(ld, N));\n"
+       << "  mat_dev_bf16 tK_all((device bfloat*)(QKVG + tb_ld), metal::dextents<int, 2>(ld, N));\n"
+       << "  mat_dev_bf16 tV_all((device bfloat*)(QKVG + tb_ld), metal::dextents<int, 2>(ld, N));\n"
+       << "  const int q_col = h * 32, k_col = hd + h * 32, v_col = 2 * hd + h * 32;\n";
+    if (fuse_drow) {
+      ss << "  const device bf16* Gatep = QKVG + base_b + 3 * hd;\n"
+         << "  const device bf16* Yp = Y_gated + bh_hd;\n"
+         << "  const device bf16* Gp = G_out + bh_hd;\n"
+         << "  device bf16* G_attnp = G_attn + bh_hd;\n"
+         << "  device bf16* dGatep = dGate + bh_hd;\n";
+      if (batched) {
+        ss << "  const long gt = (gb_shape[0] == 1) ? 0 : long(t);\n"
+           << "  const device bf16* gbp = gb + (gt * long(H) + long(h)) * 32;\n";
+      } else {
+        ss << "  const device bf16* gbp = gb + long(h) * 32;\n";
+      }
+      ss << "  mat_dev_bf16 tG_all((device bfloat*)(G_attn + tb_hd), metal::dextents<int, 2>(hd, N));\n";
+    } else {
+      ss << "  mat_dev_bf16 tG_all((device bfloat*)(G + tb_hd), metal::dextents<int, 2>(hd, N));\n";
+    }
+  } else {
+    ss << "  const long tb_ld = tb_hd;\n"
+       << "  mat_dev_bf16 tQ_all((device bfloat*)(Q + tb_ld), metal::dextents<int, 2>(ld, N));\n"
+       << "  mat_dev_bf16 tK_all((device bfloat*)(K + tb_ld), metal::dextents<int, 2>(ld, N));\n"
+       << "  mat_dev_bf16 tV_all((device bfloat*)(V + tb_ld), metal::dextents<int, 2>(ld, N));\n"
+       << "  mat_dev_bf16 tG_all((device bfloat*)(G + tb_hd), metal::dextents<int, 2>(hd, N));\n"
+       << "  const int q_col = h * 32, k_col = h * 32, v_col = h * 32;\n";
+    if (fuse_drow) {
+      ss << "  const device bf16* Gp = G + bh_hd;\n"
+         << "  const device bf16* Yp = Y + bh_hd;\n";
+    }
+  }
+  if (direct_pack4) {
+    ss << "  device bf16* dQp = dQKVG + base_b;\n"
+       << "  device bf16* dGp = dQKVG + base_b + 3 * hd;\n"
+       << "  const device bf16* dGatep = dGate + bh_hd;\n";
+  } else {
+    ss << "  device bf16* dQp = dQ + bh_hd;\n";
+  }
+  ss << "  const auto Lp = L + bhn_off * 2;\n"
+     << "  " << (fuse_drow ? "device float* Dp = D + bhn_off;\n" : "const auto Dp = D + bhn_off;\n");
+  if (batched) {
+    ss << "  const long mt = (mask_shape[0] == 1) ? 0 : long(t);\n"
+       << "  const long mb = (mask_shape[1] == 1) ? 0 : long(b_clamped);\n"
+       << "  const auto mp = mask + (mt * long(mask_shape[1]) + mb) * long(N);\n";
+  } else {
+    ss << "  const long mb = (mask_shape[0] == 1) ? 0 : long(b_clamped);\n"
+       << "  const auto mp = mask + mb * long(N);\n";
+  }
+  if (fuse_drow) {
+    ss << "  if (b_ok) {\n"
+       << "    frag_bf16 gf0, gf1;\n"
+       << "    float d_row[2];\n"
+       << "    if (q_full) {\n"
+       << "      load_frag_vec(gf0, Gp, q0, 0, hd, sc); load_frag_vec(gf1, Gp, q0, 16, hd, sc);\n"
+       << "    } else {\n"
+       << "      load_frag_rows(gf0, Gp, q0, 0, N, hd, sc); load_frag_rows(gf1, Gp, q0, 16, N, hd, sc);\n"
+       << "    }\n";
+    EmitFusedDrowPrologueFast16(ss, qkvg);
+    // Ensure G_attn (qkvg) and D written by lane sc.x==0 are visible across the simdgroup.
+    ss << "    simdgroup_barrier(mem_flags::mem_device);\n";
+    ss << "  }\n";
+  }
+  ss << "  auto ct_q = op_s.get_left_input_cooperative_tensor<bfloat, bfloat, float>();\n"
+     << "  auto ct_g = op_s.get_left_input_cooperative_tensor<bfloat, bfloat, float>();\n"
+     << "  auto ct_dq = op_dq.get_destination_cooperative_tensor<decltype(tDs_tg), decltype(tK_all), float>();\n"
+     << "  if (b_ok) {\n"
+     << "    if (q_full) {\n"
+     << "      auto tQ = tQ_all.slice<32, 16>(q_col, q0);\n"
+     << "      auto tG = tG_all.slice<32, 16>(h * 32, q0);\n"
+     << "      ct_q.load(tQ);\n"
+     << "      ct_g.load(tG);\n"
+     << "    }\n"
+     << "    #pragma unroll\n"
+     << "    for (uint16_t i = 0; i < ct_dq.get_capacity(); ++i) {\n"
+     << "      if (ct_dq.is_valid_element(i)) ct_dq[i] = 0.0f;\n"
+     << "    }\n"
+     << "  }\n"
+     << "  for (int k0 = 0; k0 < N; k0 += 32) {\n"
+     << "    const bool k_full = (k0 + 32 <= N);\n"
+     << "    const int db_gc = k0 + db_col_l;\n"
+     << "    const bool db_vec_ok = db_align_ok && k_full && db_gr_ok;\n"
+     << "    const long db_off = long(db_gr) * long(N) + db_gc;\n"
+     << "    " << db_vec_f << " db_prev = " << db_vec_f << "(0.0f);\n"
+     << "    if (!first_bg && db_vec_ok) {\n"
+     << "      db_prev = *(const device " << db_vec_f << "*)(dBp + db_off);\n"
+     << "    }\n"
+     << "    if (b_ok) {\n"
+     << "      auto ct_s = op_s.get_destination_cooperative_tensor<decltype(tQ_all), decltype(tK_all), float>();\n"
+     << "      auto ct_dp = op_s.get_destination_cooperative_tensor<decltype(tG_all), decltype(tV_all), float>();\n"
+     << "      if (q_full && k_full) {\n"
+     << "        auto tK = tK_all.slice<32, 32>(k_col, k0);\n"
+     << "        auto tV = tV_all.slice<32, 32>(v_col, k0);\n"
+     << "        op_s.run(ct_q, tK, ct_s);\n"
+     << "        op_s.run(ct_g, tV, ct_dp);\n"
+     << "      } else if (q_full) {\n"
+     << "        auto tK = tK_all.slice(k_col, k0);\n"
+     << "        auto tV = tV_all.slice(v_col, k0);\n"
+     << "        op_s.run(ct_q, tK, ct_s);\n"
+     << "        op_s.run(ct_g, tV, ct_dp);\n"
+     << "      } else {\n"
+     << "        auto tQ = tQ_all.slice(q_col, q0);\n"
+     << "        auto tG = tG_all.slice(h * 32, q0);\n"
+     << "        auto tK = tK_all.slice(k_col, k0);\n"
+     << "        auto tV = tV_all.slice(v_col, k0);\n"
+     << "        op_s.run(tQ, tK, ct_s);\n"
+     << "        op_s.run(tG, tV, ct_dp);\n"
+     << "      }\n"
+     << "      #pragma unroll\n"
+     << "      for (uint16_t i = 0; i < ct_s.get_capacity(); ++i) {\n"
+     << "        if (ct_s.is_valid_element(i)) {\n"
+     << "          auto ids = ct_s.get_multidimensional_index(i);\n"
+     << "          int lc = int(ids[0]), lr = int(ids[1]);\n"
+     << "          int gr = q0 + lr, gc = k0 + lc;\n"
+     << "          float dsv = 0.0f;\n"
+     << "          if (gr < N && gc < N) {\n"
+     << "            float li = Lp[2 * gr + 1];\n"
+     << "            if (li > 0.0f) {\n"
+     << "              float lm = to_lm_l2(Lp[2 * gr]);\n"
+     << "              float di = Dp[gr];\n"
+     << "              float z = fma(ct_s[i], kLog2E, fma(float(bp[long(gr) * long(N) + long(gc)]), kLog2E, float(mp[gc]) * kLog2E));\n"
+     << "              float c = clamp(z, kLoL2, kHiL2);\n"
+     << "              float cd = (z > kLoL2 && z < kHiL2) ? 1.0f : ((z == kLoL2 || z == kHiL2) ? 0.5f : 0.0f);\n"
+     << "              dsv = (fast::exp2(c - lm) * li) * (ct_dp[i] - di) * cd;\n"
+     << "            }\n"
+     << "          }\n"
+     << "          ds_f_sg[lr * 32 + lc] = dsv;\n"
+     << "          ds_bf_sg[lr * 32 + lc] = bfloat(dsv);\n"
+     << "        }\n"
+     << "      }\n"
+     << "      simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+     << "      if (k_full) {\n"
+     << "        auto tK = tK_all.slice<32, 32>(k_col, k0);\n"
+     << "        op_dq.run(tDs_tg, tK, ct_dq);\n"
+     << "      } else {\n"
+     << "        auto tK = tK_all.slice(k_col, k0);\n"
+     << "        op_dq.run(tDs_tg, tK, ct_dq);\n"
+     << "      }\n"
+     << "    } else {\n"
+     << "      #pragma unroll\n"
+     << "      for (short i = 0; i < 2; ++i) {\n"
+     << "        int sr_off4 = smem_base4 + (sc.y + i * 8) * 8 + (sc.x >> 2);\n"
+     << "        ds_smem4[sr_off4] = float4(0.0f);\n"
+     << "        ds_smem4[sr_off4 + 4] = float4(0.0f);\n"
+     << "      }\n"
+     << "    }\n"
+     << "    threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+  if (use_vec4) {
+    ss << "    const int d4 = int(tid);\n"
+       << "    float4 sum = (ds_smem4[d4] + ds_smem4[d4 + 128]) + (ds_smem4[d4 + 256] + ds_smem4[d4 + 384]);\n";
+  } else {
+    ss << "    const threadgroup float2* ds_p = (const threadgroup float2*)(ds_smem4) + int(tid);\n"
+       << "    float2 s01 = ds_p[0] + ds_p[256];\n"
+       << "    float2 s23 = ds_p[512] + ds_p[768];\n"
+       << "    float2 s45 = ds_p[1024] + ds_p[1280];\n"
+       << "    float2 s67 = ds_p[1536] + ds_p[1792];\n"
+       << "    float2 sum = (s01 + s23) + (s45 + s67);\n";
+  }
+  ss << "    if (db_vec_ok) {\n"
+     << "      *(device " << db_vec_f << "*)(dBp + db_off) = first_bg ? sum : (db_prev + sum);\n"
+     << "    } else if (db_gr_ok) {\n"
+     << "      for (short j = 0; j < " << db_vec_n << "; ++j) {\n"
+     << "        int gc = db_gc + j;\n"
+     << "        if (gc < N) {\n"
+     << "          const long off = long(db_gr) * long(N) + gc;\n"
+     << "          if (first_bg) dBp[off] = sum[j]; else dBp[off] += sum[j];\n"
+     << "        }\n"
+     << "      }\n"
+     << "    }\n"
+     << "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+     << "  }\n"
+     << "  if (b_ok) {\n"
+     << "    #pragma unroll\n"
+     << "    for (uint16_t i = 0; i < ct_dq.get_capacity(); ++i) {\n"
+     << "      if (ct_dq.is_valid_element(i)) {\n"
+     << "        auto ids = ct_dq.get_multidimensional_index(i);\n"
+     << "        int gr = q0 + int(ids[1]), dc = int(ids[0]);\n"
+     << "        if (gr < N) dQp[long(gr) * " << (direct_pack4 ? "ld" : "hd") << " + dc] = bf16(ct_dq[i]);\n"
+     << "      }\n"
+     << "    }\n";
+  if (direct_pack4) {
+    ss << "    copy_tile_bf16_rows(dGatep, dGp, q0, 0, N, hd, ld, sc);\n"
+       << "    copy_tile_bf16_rows(dGatep, dGp, q0, 16, N, hd, ld, sc);\n";
+  }
+  ss << "  }\n"
+     << "}\n";
+  return ss.str();
+}
+
+// Backward dkv V5 tensor32 (D=32, single-call matmul2d_descriptor(16, 32, 32)):
+// Standalone mode cooperatively stages Q[32,32], G[32,32], L_lm_l2[32], L_li[32], D[32]
+// in threadgroup memory (12.4 KB total, 4x fewer Q/G/L/D device loads, k_active safe).
+// Direct-pack4 mode reuses ds_smem4 storage for pt_s/dst_s (0 extra TG memory).
+std::string MakeBwdDkvV5Tensor32Body(bool qkvg, bool batched, bool direct_pack4,
+                                    int dkv_warps, bool interleave_t) {
+  std::ostringstream ss;
+  if (batched) {
+    if (qkvg) {
+      ss << "const int " << ((direct_pack4 && !interleave_t) ? "T = QKVG_shape[0], " : "")
+         << "B = QKVG_shape[1], N = QKVG_shape[2], H = QKVG_shape[4];\n"
+         << "const int hd = H * 32; const int ld = 4 * hd;\n";
+    } else {
+      ss << "const int B = Q_shape[1], N = Q_shape[2], H = Q_shape[3];\n"
+         << "const int hd = H * 32; const int ld = hd;\n";
+    }
+  } else {
+    if (qkvg) {
+      ss << "const int B = QKVG_shape[0], N = QKVG_shape[1], H = QKVG_shape[3];\n"
+         << "const int hd = H * 32; const int ld = 4 * hd;\n";
+    } else {
+      ss << "const int B = Q_shape[0], N = Q_shape[1], H = Q_shape[2];\n"
+         << "const int hd = H * 32; const int ld = hd;\n";
+    }
+  }
+  ss << "const int h = int(threadgroup_position_in_grid.y);\n"
+     << "const ushort lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;\n";
+  if (direct_pack4) {
+    ss << "const int nq16 = (N + 15) / 16;\n";
+    if (batched && interleave_t) {
+      ss << "const int dkv_z = z_in_t - gz_dq_t;\n"
+         << "const int dkv_warp = (dkv_z * nq16 + int(threadgroup_position_in_grid.x)) * " << dkv_warps << " + int(sg);\n"
+         << "if (dkv_warp >= B * nq16) return;\n"
+         << "const int b = dkv_warp / nq16;\n"
+         << "const int k0 = (dkv_warp - b * nq16) * 16;\n"
+         << "const int t = t_grp;\n"
+         << "const int tb = t * B + b;\n";
+    } else {
+      ss << "const int dkv_z = int(threadgroup_position_in_grid.z) - gz_dq;\n"
+         << "const int dkv_warp = (dkv_z * nq16 + int(threadgroup_position_in_grid.x)) * " << dkv_warps << " + int(sg);\n"
+         << "const int tb_total = " << (batched ? "(T * B)" : "B") << ";\n"
+         << "if (dkv_warp >= tb_total * nq16) return;\n"
+         << "const int tb = dkv_warp / nq16;\n"
+         << "const int k0 = (dkv_warp - tb * nq16) * 16;\n";
+      if (batched) {
+        ss << "const int t = tb / B;\n"
+           << "const int b = tb - t * B;\n";
+      } else {
+        ss << "const int b = tb;\n";
+      }
+    }
+    ss << "const bool k_active = true;\n";
+  } else {
+    if (batched) {
+      ss << "const int tb = int(threadgroup_position_in_grid.z);\n"
+         << "const int t = tb / B;\n"
+         << "const int b = tb - t * B;\n";
+    } else {
+      ss << "const int b = int(threadgroup_position_in_grid.z);\n"
+         << "const int tb = b;\n"
+         << "(void)B;\n";
+    }
+    ss << "const uint tid = uint(sg) * 32u + uint(lane);\n"
+       << "const int k_block = int(threadgroup_position_in_grid.x);\n"
+       << "const int k0 = (k_block * " << dkv_warps << " + int(sg)) * 16;\n"
+       << "const bool k_active = (k0 < N);\n";
+  }
+  ss << "const long tb_hd = long(tb) * long(N) * long(hd);\n"
+     << "const long bh_hd = tb_hd + long(h) * 32;\n"
+     << "const long bhn_off = (long(tb) * H + long(h)) * long(N);\n";
+  if (qkvg) {
+    ss << "const long tb_ld = long(tb) * long(N) * long(ld);\n"
+       << "const long base_b = tb_ld + long(h) * 32;\n"
+       << "const device bf16* Qp = QKVG + base_b;\n"
+       << "mat_dev_bf16 tK_all((device bfloat*)(QKVG + tb_ld), metal::dextents<int, 2>(ld, N));\n"
+       << "mat_dev_bf16 tV_all((device bfloat*)(QKVG + tb_ld), metal::dextents<int, 2>(ld, N));\n"
+       << "const int k_col = hd + h * 32, v_col = 2 * hd + h * 32;\n";
+    if (direct_pack4) {
+      ss << "mat_dev_bf16 tQ_dev((device bfloat*)(QKVG + tb_ld), metal::dextents<int, 2>(ld, N));\n"
+         << "mat_dev_bf16 tG_dev((device bfloat*)(G + tb_hd), metal::dextents<int, 2>(hd, N));\n";
+    }
+  } else {
+    ss << "const long tb_ld = tb_hd;\n"
+       << "const device bf16* Qp = Q + bh_hd;\n"
+       << "mat_dev_bf16 tK_all((device bfloat*)(K + tb_ld), metal::dextents<int, 2>(ld, N));\n"
+       << "mat_dev_bf16 tV_all((device bfloat*)(V + tb_ld), metal::dextents<int, 2>(ld, N));\n"
+       << "const int k_col = h * 32, v_col = h * 32;\n";
+  }
+  ss << "const device bf16* Gp = G + bh_hd;\n";
+  if (direct_pack4) {
+    ss << "device bf16* dKp = dQKVG + base_b + hd;\n"
+       << "device bf16* dVp = dQKVG + base_b + 2 * hd;\n";
+  } else {
+    ss << "device bf16* dKp = dK + bh_hd; device bf16* dVp = dV + bh_hd;\n";
+  }
+  ss << "const auto Lp = L + bhn_off * 2; const auto Dp = D + bhn_off;\n";
+  if (batched) {
+    ss << "const long mt = (mask_shape[0] == 1) ? 0 : long(t);\n"
+       << "const long mb = (mask_shape[1] == 1) ? 0 : long(b);\n"
+       << "const auto mp = mask + (mt * long(mask_shape[1]) + mb) * long(N);\n"
+       << "const long bt = (biasT_shape[0] == 1) ? 0 : long(t);\n"
+       << "const auto btp = biasT + (bt * long(H) + long(h)) * long(N) * long(N);\n";
+  } else {
+    ss << "const long mb = (mask_shape[0] == 1) ? 0 : long(b);\n"
+       << "const auto mp = mask + mb * long(N);\n"
+       << "const auto btp = biasT + long(h) * long(N) * long(N);\n";
+  }
+  if (!direct_pack4) {
+    ss << "threadgroup bfloat Q_s[32 * 32];\n"
+       << "threadgroup bfloat G_s[32 * 32];\n"
+       << "threadgroup float L_lm_s[32], L_li_s[32], D_s[32];\n"
+       << "threadgroup bfloat pt_s[" << dkv_warps << " * 512];\n"
+       << "threadgroup bfloat dst_s[" << dkv_warps << " * 512];\n"
+       << "mat_tg_bf16 tQ_tg(Q_s, metal::dextents<int, 2>(32, 32));\n"
+       << "mat_tg_bf16 tG_tg(G_s, metal::dextents<int, 2>(32, 32));\n"
+       << "threadgroup bfloat* pt_sg = pt_s + int(sg) * 512;\n"
+       << "threadgroup bfloat* dst_sg = dst_s + int(sg) * 512;\n";
+  } else {
+    // Reuse unused ds_smem4 storage (dkv_warps * 2048 B = 2 * dkv_warps * 512 bf16).
+    ss << "threadgroup bfloat* pt_sg = (threadgroup bfloat*)ds_smem4 + int(sg) * 512;\n"
+       << "threadgroup bfloat* dst_sg = (threadgroup bfloat*)ds_smem4 + (" << dkv_warps << " + int(sg)) * 512;\n";
+  }
+  ss << "mat_tg_bf16 tPt_tg(pt_sg, metal::dextents<int, 2>(32, 16));\n"
+     << "mat_tg_bf16 tDst_tg(dst_sg, metal::dextents<int, 2>(32, 16));\n"
+     << "constexpr auto desc_s = mpp::tensor_ops::matmul2d_descriptor(\n"
+     << "    16, 32, 32, false, true, true,\n"
+     << "    mpp::tensor_ops::matmul2d_descriptor::mode::multiply);\n"
+     << "constexpr auto desc_acc = mpp::tensor_ops::matmul2d_descriptor(\n"
+     << "    16, 32, 32, false, false, true,\n"
+     << "    mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);\n"
+     << "mpp::tensor_ops::matmul2d<desc_s, metal::execution_simdgroup> op_s;\n"
+     << "mpp::tensor_ops::matmul2d<desc_acc, metal::execution_simdgroup> op_acc;\n"
+     << "const bool k_full = k_active && (k0 + 16 <= N);\n"
+     << "auto ct_k = op_s.get_left_input_cooperative_tensor<bfloat, bfloat, float>();\n"
+     << "auto ct_v = op_s.get_left_input_cooperative_tensor<bfloat, bfloat, float>();\n"
+     << "if (k_active && k_full) {\n"
+     << "  auto tK = tK_all.slice<32, 16>(k_col, k0);\n"
+     << "  auto tV = tV_all.slice<32, 16>(v_col, k0);\n"
+     << "  ct_k.load(tK);\n"
+     << "  ct_v.load(tV);\n"
+     << "}\n"
+     << "auto ct_dk = op_acc.get_destination_cooperative_tensor<decltype(tDst_tg), decltype(tK_all), float>();\n"
+     << "auto ct_dv = op_acc.get_destination_cooperative_tensor<decltype(tPt_tg), decltype(tV_all), float>();\n"
+     << "#pragma unroll\n"
+     << "for (uint16_t i = 0; i < ct_dk.get_capacity(); ++i) {\n"
+     << "  if (ct_dk.is_valid_element(i)) ct_dk[i] = 0.0f;\n"
+     << "}\n"
+     << "#pragma unroll\n"
+     << "for (uint16_t i = 0; i < ct_dv.get_capacity(); ++i) {\n"
+     << "  if (ct_dv.is_valid_element(i)) ct_dv[i] = 0.0f;\n"
+     << "}\n"
+     << "for (int q0 = 0; q0 < N; q0 += 32) {\n";
+  if (!direct_pack4) {
+    ss << "  #pragma unroll\n"
+       << "  for (int it = 0; it < 2; ++it) {\n"
+       << "    const int e = int(tid) + it * 128, qi = e >> 3, di = (e & 7) * 4, gq = q0 + qi;\n"
+       << "    *(threadgroup bf16x4*)(Q_s + qi * 32 + di) = (gq < N) ? *(const device bf16x4*)(Qp + long(gq) * ld + di) : bf16x4(bf16(0.0f));\n"
+       << "    *(threadgroup bf16x4*)(G_s + qi * 32 + di) = (gq < N) ? *(const device bf16x4*)(Gp + long(gq) * hd + di) : bf16x4(bf16(0.0f));\n"
+       << "  }\n"
+       << "  if (tid < 32u) {\n"
+       << "    int gq = q0 + int(tid);\n"
+       << "    if (gq < N) { float2 lv = *(const device float2*)(Lp + 2 * gq); L_lm_s[tid] = to_lm_l2(lv.x); L_li_s[tid] = lv.y; D_s[tid] = Dp[gq]; }\n"
+       << "    else { L_lm_s[tid] = kLoL2; L_li_s[tid] = 0.0f; D_s[tid] = 0.0f; }\n"
+       << "  }\n"
+       << "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+       << "  if (k_active) {\n"
+       << "    auto ct_st = op_s.get_destination_cooperative_tensor<decltype(tK_all), decltype(tQ_tg), float>();\n"
+       << "    auto ct_dpt = op_s.get_destination_cooperative_tensor<decltype(tV_all), decltype(tG_tg), float>();\n"
+       << "    if (k_full) {\n"
+       << "      op_s.run(ct_k, tQ_tg, ct_st);\n"
+       << "      op_s.run(ct_v, tG_tg, ct_dpt);\n"
+       << "    } else {\n"
+       << "      auto tK = tK_all.slice(k_col, k0);\n"
+       << "      auto tV = tV_all.slice(v_col, k0);\n"
+       << "      op_s.run(tK, tQ_tg, ct_st);\n"
+       << "      op_s.run(tV, tG_tg, ct_dpt);\n"
+       << "    }\n"
+       << "    #pragma unroll\n"
+       << "    for (uint16_t i = 0; i < ct_st.get_capacity(); ++i) {\n"
+       << "      if (ct_st.is_valid_element(i)) {\n"
+       << "        auto ids = ct_st.get_multidimensional_index(i);\n"
+       << "        int lc = int(ids[0]), lr = int(ids[1]);\n"
+       << "        int kr = k0 + lr, cq = q0 + lc;\n"
+       << "        float pv = 0.0f, dsv = 0.0f;\n"
+       << "        if (kr < N && cq < N) {\n"
+       << "          float li = L_li_s[lc];\n"
+       << "          if (li > 0.0f) {\n"
+       << "            float z = fma(ct_st[i], kLog2E, fma(float(btp[long(kr) * long(N) + long(cq)]), kLog2E, float(mp[kr]) * kLog2E));\n"
+       << "            float c = clamp(z, kLoL2, kHiL2);\n"
+       << "            float cd = (z > kLoL2 && z < kHiL2) ? 1.0f : ((z == kLoL2 || z == kHiL2) ? 0.5f : 0.0f);\n"
+       << "            pv = fast::exp2(c - L_lm_s[lc]) * li;\n"
+       << "            dsv = pv * (ct_dpt[i] - D_s[lc]) * cd;\n"
+       << "          }\n"
+       << "        }\n"
+       << "        pt_sg[lr * 32 + lc] = bfloat(pv);\n"
+       << "        dst_sg[lr * 32 + lc] = bfloat(dsv);\n"
+       << "      }\n"
+       << "    }\n"
+       << "    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+       << "    op_acc.run(tPt_tg, tG_tg, ct_dv);\n"
+       << "    op_acc.run(tDst_tg, tQ_tg, ct_dk);\n"
+       << "  }\n"
+       << "  threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+  } else {
+    ss << "  const bool q_full = (q0 + 32 <= N);\n"
+       << "  auto ct_st = op_s.get_destination_cooperative_tensor<decltype(tK_all), decltype(tQ_dev), float>();\n"
+       << "  auto ct_dpt = op_s.get_destination_cooperative_tensor<decltype(tV_all), decltype(tG_dev), float>();\n"
+       << "  if (k_full && q_full) {\n"
+       << "    auto tQ = tQ_dev.slice<32, 32>(h * 32, q0);\n"
+       << "    auto tG = tG_dev.slice<32, 32>(h * 32, q0);\n"
+       << "    op_s.run(ct_k, tQ, ct_st);\n"
+       << "    op_s.run(ct_v, tG, ct_dpt);\n"
+       << "  } else if (k_full) {\n"
+       << "    auto tQ = tQ_dev.slice(h * 32, q0);\n"
+       << "    auto tG = tG_dev.slice(h * 32, q0);\n"
+       << "    op_s.run(ct_k, tQ, ct_st);\n"
+       << "    op_s.run(ct_v, tG, ct_dpt);\n"
+       << "  } else {\n"
+       << "    auto tK = tK_all.slice(k_col, k0);\n"
+       << "    auto tV = tV_all.slice(v_col, k0);\n"
+       << "    auto tQ = tQ_dev.slice(h * 32, q0);\n"
+       << "    auto tG = tG_dev.slice(h * 32, q0);\n"
+       << "    op_s.run(tK, tQ, ct_st);\n"
+       << "    op_s.run(tV, tG, ct_dpt);\n"
+       << "  }\n"
+       << "  #pragma unroll\n"
+       << "  for (uint16_t i = 0; i < ct_st.get_capacity(); ++i) {\n"
+       << "    if (ct_st.is_valid_element(i)) {\n"
+       << "      auto ids = ct_st.get_multidimensional_index(i);\n"
+       << "      int lc = int(ids[0]), lr = int(ids[1]);\n"
+       << "      int kr = k0 + lr, cq = q0 + lc;\n"
+       << "      float pv = 0.0f, dsv = 0.0f;\n"
+       << "      if (kr < N && cq < N) {\n"
+       << "        float li = Lp[2 * cq + 1];\n"
+       << "        if (li > 0.0f) {\n"
+       << "          float lm = to_lm_l2(Lp[2 * cq]);\n"
+       << "          float z = fma(ct_st[i], kLog2E, fma(float(btp[long(kr) * long(N) + long(cq)]), kLog2E, float(mp[kr]) * kLog2E));\n"
+       << "          float c = clamp(z, kLoL2, kHiL2);\n"
+       << "          float cd = (z > kLoL2 && z < kHiL2) ? 1.0f : ((z == kLoL2 || z == kHiL2) ? 0.5f : 0.0f);\n"
+       << "          pv = fast::exp2(c - lm) * li;\n"
+       << "          dsv = pv * (ct_dpt[i] - Dp[cq]) * cd;\n"
+       << "        }\n"
+       << "      }\n"
+       << "      pt_sg[lr * 32 + lc] = bfloat(pv);\n"
+       << "      dst_sg[lr * 32 + lc] = bfloat(dsv);\n"
+       << "    }\n"
+       << "  }\n"
+       << "  simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+       << "  if (q_full) {\n"
+       << "    auto tQ = tQ_dev.slice<32, 32>(h * 32, q0);\n"
+       << "    auto tG = tG_dev.slice<32, 32>(h * 32, q0);\n"
+       << "    op_acc.run(tPt_tg, tG, ct_dv);\n"
+       << "    op_acc.run(tDst_tg, tQ, ct_dk);\n"
+       << "  } else {\n"
+       << "    auto tQ = tQ_dev.slice(h * 32, q0);\n"
+       << "    auto tG = tG_dev.slice(h * 32, q0);\n"
+       << "    op_acc.run(tPt_tg, tG, ct_dv);\n"
+       << "    op_acc.run(tDst_tg, tQ, ct_dk);\n"
+       << "  }\n"
+       << "  simdgroup_barrier(mem_flags::mem_threadgroup);\n";
+  }
+  ss << "}\n"
+     << "if (k_active) {\n"
+     << "  #pragma unroll\n"
+     << "  for (uint16_t i = 0; i < ct_dk.get_capacity(); ++i) {\n"
+     << "    if (ct_dk.is_valid_element(i)) {\n"
+     << "      auto ids = ct_dk.get_multidimensional_index(i);\n"
+     << "      int gr = k0 + int(ids[1]), dc = int(ids[0]);\n"
+     << "      if (gr < N) dKp[long(gr) * " << (direct_pack4 ? "ld" : "hd") << " + dc] = bf16(ct_dk[i]);\n"
+     << "    }\n"
+     << "  }\n"
+     << "  #pragma unroll\n"
+     << "  for (uint16_t i = 0; i < ct_dv.get_capacity(); ++i) {\n"
+     << "    if (ct_dv.is_valid_element(i)) {\n"
+     << "      auto ids = ct_dv.get_multidimensional_index(i);\n"
+     << "      int gr = k0 + int(ids[1]), dc = int(ids[0]);\n"
+     << "      if (gr < N) dVp[long(gr) * " << (direct_pack4 ? "ld" : "hd") << " + dc] = bf16(ct_dv[i]);\n"
+     << "    }\n"
+     << "  }\n"
+     << "}\n";
+  return ss.str();
+}
+
+std::string MakeNaxDirectPack4V5Tensor32Body(int bg_warps, bool batched, bool interleave_t) {
+  const int smem_vec4s = (bg_warps * 512) / 4;
+  std::ostringstream ss;
+  ss << "threadgroup float4 ds_smem4[" << smem_vec4s << "];\n"
+     << "threadgroup bfloat ds_bf16_s[" << (bg_warps * 512) << "];\n";
+  if (batched && interleave_t) {
+    ss << "const int B_top = QKVG_shape[1];\n"
+       << "const int gz_dkv_t = (B_top + " << (bg_warps - 1) << ") / " << bg_warps << ";\n"
+       << "const int gz_dq_t = int(SLABS);\n"
+       << "const int gz_per_t = gz_dq_t + gz_dkv_t;\n"
+       << "const int tg_z_top = int(threadgroup_position_in_grid.z);\n"
+       << "const int t_grp = tg_z_top / gz_per_t;\n"
+       << "const int z_in_t = tg_z_top - t_grp * gz_per_t;\n"
+       << "if (z_in_t < gz_dq_t) {\n"
+       << MakeBwdDqV5Tensor32Body(/*qkvg=*/true, bg_warps, /*batched=*/true,
+                                 /*direct_pack4=*/true, /*fuse_drow=*/false,
+                                 /*emit_smem_decl=*/false, /*interleave_t=*/true)
+       << "} else {\n"
+       << MakeBwdDkvV5Tensor32Body(/*qkvg=*/true, /*batched=*/true,
+                                  /*direct_pack4=*/true, bg_warps,
+                                  /*interleave_t=*/true)
+       << "}\n";
+    return ss.str();
+  }
+  if (batched) {
+    ss << "const int T_top = QKVG_shape[0];\n";
+  }
+  ss << "const int gz_dq = " << (batched ? "(T_top * int(SLABS))" : "int(SLABS)") << ";\n"
+     << "const int tg_z_top = int(threadgroup_position_in_grid.z);\n"
+     << "if (tg_z_top < gz_dq) {\n"
+     << MakeBwdDqV5Tensor32Body(/*qkvg=*/true, bg_warps, batched,
+                               /*direct_pack4=*/true, /*fuse_drow=*/false,
+                               /*emit_smem_decl=*/false, /*interleave_t=*/false)
+     << "} else {\n"
+     << MakeBwdDkvV5Tensor32Body(/*qkvg=*/true, batched,
+                                /*direct_pack4=*/true, bg_warps,
+                                /*interleave_t=*/false)
+     << "}\n";
+  return ss.str();
+}
+
+// ============================================================================
 // Portable Apple7+ (M1-M5) simdgroup_matrix Headers & Kernels
 // ============================================================================
 // Rules from colabfold-metal METAL.md:
@@ -2829,6 +4976,168 @@ const mx::fast::CustomKernelFunction& GetNaxDirectPack4Kernel(
   return *slot;
 }
 
+// ----------------------------------------------------------------------------
+// Wave 5 M5 NAX D=32 Kernel Registries (lazy compiled only when invoked on M5)
+// ----------------------------------------------------------------------------
+
+const mx::fast::CustomKernelFunction& GetDrowV5Kernel(int D, bool qkvg, bool batched) {
+  auto build = [](int d, bool q, bool b) {
+    const std::string suf = (b ? "_batched" : "") + std::string(q ? "_qkvg_d" : "_d") + std::to_string(d);
+    if (!q) {
+      return new mx::fast::CustomKernelFunction(mx::fast::metal_kernel(
+          "fbc_nax_v5_flash_drow" + suf, {"G", "Y"}, {"D"},
+          MakeBwdDrowV5Body(d, false, b), kNaxV5Header, true, false));
+    }
+    return new mx::fast::CustomKernelFunction(mx::fast::metal_kernel(
+        "fbc_nax_v5_flash_drow" + suf, {"G_out", "Y_gated", "QKVG", "gb"},
+        {"D", "G_attn", "dGate"}, MakeBwdDrowV5Body(d, true, b), kNaxV5Header, true, false));
+  };
+  const int d_idx = (D == 32) ? 1 : ((D == 16) ? 0 : -1);
+  if (d_idx < 0) {
+    throw std::invalid_argument("metaljax flash_tri_attn supports only head_dim in {16, 32}");
+  }
+  static mx::fast::CustomKernelFunction* cache[2][2][2] = {};
+  static std::mutex mu;
+  std::lock_guard<std::mutex> lock(mu);
+  auto*& slot = cache[d_idx][qkvg ? 1 : 0][batched ? 1 : 0];
+  if (!slot) slot = build(D, qkvg, batched);
+  return *slot;
+}
+
+const mx::fast::CustomKernelFunction& GetNaxFwdV5Kernel(
+    bool qkvg, bool batched, NaxV5MmaMode mode) {
+  static mx::fast::CustomKernelFunction* cache[2][2][2] = {};
+  static std::mutex mu;
+  std::lock_guard<std::mutex> lock(mu);
+  const int m_idx = (mode == NaxV5MmaMode::kTensor32) ? 1 : 0;
+  auto*& slot = cache[qkvg ? 1 : 0][batched ? 1 : 0][m_idx];
+  if (!slot) {
+    const std::string tag = (m_idx ? "_t32" : "_f16") +
+                            std::string(batched ? "_batched" : "") +
+                            std::string(qkvg ? "_qkvg_d32" : "_d32");
+    const std::string body = m_idx ? MakeFwdV5Tensor32Body(qkvg, batched)
+                                   : MakeFwdV5Fast16Body(qkvg, batched);
+    if (!qkvg) {
+      slot = new mx::fast::CustomKernelFunction(mx::fast::metal_kernel(
+          "fbc_nax_v5_flash_fwd" + tag, {"Q", "K", "V", "mask", "bias"}, {"Y", "L"},
+          body, kNaxV5Header, true, false));
+    } else {
+      slot = new mx::fast::CustomKernelFunction(mx::fast::metal_kernel(
+          "fbc_nax_v5_flash_fwd" + tag, {"QKVG", "gb", "mask", "bias"}, {"Y", "L"},
+          body, kNaxV5Header, true, false));
+    }
+  }
+  return *slot;
+}
+
+const mx::fast::CustomKernelFunction& GetNaxDqV5Kernel(
+    bool qkvg, bool batched, int bg_warps, bool fuse_drow, NaxV5MmaMode mode) {
+  static mx::fast::CustomKernelFunction* cache[2][2][2][2][2] = {};
+  static std::mutex mu;
+  std::lock_guard<std::mutex> lock(mu);
+  const int w_idx = (bg_warps == 8) ? 1 : 0;
+  const int m_idx = (mode == NaxV5MmaMode::kTensor32) ? 1 : 0;
+  auto*& slot = cache[qkvg ? 1 : 0][batched ? 1 : 0][w_idx][fuse_drow ? 1 : 0][m_idx];
+  if (!slot) {
+    const std::string tag = (m_idx ? "_t32" : "_f16") +
+                            std::string(w_idx ? "_w8" : "_w4") +
+                            std::string(fuse_drow ? "_fd" : "") +
+                            std::string(batched ? "_batched" : "") +
+                            std::string(qkvg ? "_qkvg_d32" : "_d32");
+    const std::string body =
+        m_idx ? MakeBwdDqV5Tensor32Body(qkvg, w_idx ? 8 : 4, batched,
+                                        /*direct_pack4=*/false, fuse_drow,
+                                        /*emit_smem_decl=*/true, /*interleave_t=*/false)
+              : MakeBwdDqV5Fast16Body(qkvg, w_idx ? 8 : 4, batched,
+                                      /*direct_pack4=*/false, fuse_drow,
+                                      /*emit_smem_decl=*/true, /*interleave_t=*/false);
+    if (!qkvg) {
+      if (fuse_drow) {
+        slot = new mx::fast::CustomKernelFunction(mx::fast::metal_kernel(
+            "fbc_nax_v5_flash_dq_on2" + tag,
+            {"Q", "K", "V", "G", "Y", "L", "mask", "bias"}, {"dQ", "dBslab", "D"},
+            body, kNaxV5Header, true, false));
+      } else {
+        slot = new mx::fast::CustomKernelFunction(mx::fast::metal_kernel(
+            "fbc_nax_v5_flash_dq_on2" + tag,
+            {"Q", "K", "V", "G", "L", "D", "mask", "bias"}, {"dQ", "dBslab"},
+            body, kNaxV5Header, true, false));
+      }
+    } else {
+      if (fuse_drow) {
+        slot = new mx::fast::CustomKernelFunction(mx::fast::metal_kernel(
+            "fbc_nax_v5_flash_dq_on2" + tag,
+            {"QKVG", "gb", "Y_gated", "G_out", "L", "mask", "bias"},
+            {"dQ", "dBslab", "D", "G_attn", "dGate"},
+            body, kNaxV5Header, true, false));
+      } else {
+        slot = new mx::fast::CustomKernelFunction(mx::fast::metal_kernel(
+            "fbc_nax_v5_flash_dq_on2" + tag,
+            {"QKVG", "G", "L", "D", "mask", "bias"}, {"dQ", "dBslab"},
+            body, kNaxV5Header, true, false));
+      }
+    }
+  }
+  return *slot;
+}
+
+const mx::fast::CustomKernelFunction& GetNaxDkvV5Kernel(
+    bool qkvg, bool batched, NaxV5MmaMode mode) {
+  static mx::fast::CustomKernelFunction* cache[2][2][2] = {};
+  static std::mutex mu;
+  std::lock_guard<std::mutex> lock(mu);
+  const int m_idx = (mode == NaxV5MmaMode::kTensor32) ? 1 : 0;
+  auto*& slot = cache[qkvg ? 1 : 0][batched ? 1 : 0][m_idx];
+  if (!slot) {
+    const std::string tag = (m_idx ? "_t32" : "_f16") +
+                            std::string(batched ? "_batched" : "") +
+                            std::string(qkvg ? "_qkvg_d32" : "_d32");
+    const std::string body =
+        m_idx ? MakeBwdDkvV5Tensor32Body(qkvg, batched, /*direct_pack4=*/false,
+                                         kDkvWarps, /*interleave_t=*/false)
+              : MakeBwdDkvV5Fast16Body(qkvg, batched, /*direct_pack4=*/false,
+                                       kDkvWarps, /*interleave_t=*/false);
+    if (!qkvg) {
+      slot = new mx::fast::CustomKernelFunction(mx::fast::metal_kernel(
+          "fbc_nax_v5_flash_dkv" + tag,
+          {"Q", "K", "V", "G", "L", "D", "mask", "biasT"}, {"dK", "dV"},
+          body, kNaxV5Header, true, false));
+    } else {
+      slot = new mx::fast::CustomKernelFunction(mx::fast::metal_kernel(
+          "fbc_nax_v5_flash_dkv" + tag,
+          {"QKVG", "G", "L", "D", "mask", "biasT"}, {"dK", "dV"},
+          body, kNaxV5Header, true, false));
+    }
+  }
+  return *slot;
+}
+
+const mx::fast::CustomKernelFunction& GetNaxDirectPack4V5Kernel(
+    int bg_warps, bool batched, bool interleave_t, NaxV5MmaMode mode) {
+  static mx::fast::CustomKernelFunction* cache[2][3][2] = {};
+  static std::mutex mu;
+  std::lock_guard<std::mutex> lock(mu);
+  const int w_idx = (bg_warps == 8) ? 1 : 0;
+  const int b_mode = batched ? (interleave_t ? 2 : 1) : 0;
+  const int m_idx = (mode == NaxV5MmaMode::kTensor32) ? 1 : 0;
+  auto*& slot = cache[w_idx][b_mode][m_idx];
+  if (!slot) {
+    const std::string tag = (m_idx ? "_t32" : "_f16") +
+                            std::string(w_idx ? "_w8" : "_w4") +
+                            (batched ? (interleave_t ? "_batched_it" : "_batched") : "") +
+                            "_d32";
+    const std::string body =
+        m_idx ? MakeNaxDirectPack4V5Tensor32Body(w_idx ? 8 : 4, batched, batched && interleave_t)
+              : MakeNaxDirectPack4V5Fast16Body(w_idx ? 8 : 4, batched, batched && interleave_t);
+    slot = new mx::fast::CustomKernelFunction(mx::fast::metal_kernel(
+        "fbc_nax_v5_flash_qkvg_dqkv_direct" + tag,
+        {"QKVG", "G", "L", "D", "mask", "bias", "biasT", "dGate"},
+        {"dQKVG", "dBslab"},
+        body, kNaxV5Header, true, false));
+  }
+  return *slot;
+}
+
 struct SgKernels {
   mx::fast::CustomKernelFunction fwd, dq_on2, dq_legacy, dkv;
 };
@@ -3135,6 +5444,10 @@ bool FlashDirectPack4Enabled(int N, int /*T*/) {
   return N <= kDirectPack4AutoMaxN;
 }
 
+bool FlashV5NaxEnabled() {
+  return EnvFlagDefault("METALJAX_FLASH_V5_NAX", true);
+}
+
 namespace {
 
 mx::array NormalizeBatchedMask(const mx::array& mask, int T, int B, int N, const char* op) {
@@ -3204,23 +5517,34 @@ std::vector<mx::array> FlashTriAttnForward(const std::vector<mx::array>& xs) {
   }
   std::vector<mx::array> outs;
   if (use_nax) {
-    const NaxTileVariant tv = ResolveNaxTileVariant();
-    if (UseV3Fwd(tv, N)) {
-      const auto& kf = GetNaxFwdV3Kernel(D, /*qkvg=*/false);
-      const int BQ = 32 * kFwdWarps;
+    if (D == 32 && FlashV5NaxEnabled()) {
+      const NaxV5MmaMode mma_mode = ResolveNaxV5MmaMode();
+      const auto& kf = GetNaxFwdV5Kernel(/*qkvg=*/false, /*batched=*/false, mma_mode);
+      const int BQ = (mma_mode == NaxV5MmaMode::kTensor32 ? 16 : 32) * kFwdWarps;
       const int nblocks = (N + BQ - 1) / BQ;
       outs = kf({Q, K, V, mask, bias}, {{B, N, H, D}, {B, H, N, 2}},
                 {mx::bfloat16, mx::float32},
                 {nblocks * kFwdWarps * 32, H, B}, {kFwdWarps * 32, 1, 1},
                 {}, std::nullopt, false, {});
     } else {
-      const auto& k = GetNaxKernels(D, /*qkvg=*/false);
-      const int BQ = 16 * kFwdWarps;
-      const int nblocks = (N + BQ - 1) / BQ;
-      outs = k.fwd({Q, K, V, mask, bias}, {{B, N, H, D}, {B, H, N, 2}},
-                   {mx::bfloat16, mx::float32},
-                   {nblocks * kFwdWarps * 32, H, B}, {kFwdWarps * 32, 1, 1},
-                   {}, std::nullopt, false, {});
+      const NaxTileVariant tv = ResolveNaxTileVariant();
+      if (UseV3Fwd(tv, N)) {
+        const auto& kf = GetNaxFwdV3Kernel(D, /*qkvg=*/false);
+        const int BQ = 32 * kFwdWarps;
+        const int nblocks = (N + BQ - 1) / BQ;
+        outs = kf({Q, K, V, mask, bias}, {{B, N, H, D}, {B, H, N, 2}},
+                  {mx::bfloat16, mx::float32},
+                  {nblocks * kFwdWarps * 32, H, B}, {kFwdWarps * 32, 1, 1},
+                  {}, std::nullopt, false, {});
+      } else {
+        const auto& k = GetNaxKernels(D, /*qkvg=*/false);
+        const int BQ = 16 * kFwdWarps;
+        const int nblocks = (N + BQ - 1) / BQ;
+        outs = k.fwd({Q, K, V, mask, bias}, {{B, N, H, D}, {B, H, N, 2}},
+                     {mx::bfloat16, mx::float32},
+                     {nblocks * kFwdWarps * 32, H, B}, {kFwdWarps * 32, 1, 1},
+                     {}, std::nullopt, false, {});
+      }
     }
   } else {
     const auto& k = GetSgKernels(D, /*qkvg=*/false, SimdgroupBfloatAvailable());
@@ -3265,67 +5589,91 @@ std::vector<mx::array> FlashTriAttnBackward(const std::vector<mx::array>& xs) {
   const DbMode db_mode = ResolveDbMode();
   const bool db_o_n2 = (db_mode == DbMode::kSlab);
   const NaxTileVariant tv = ResolveNaxTileVariant();
-  const int dq_warps = use_nax ? NaxDqWarps(tv, db_mode) : kBgWarps;
-  const bool dq_dbuf = use_nax ? NaxDqDbuf(tv, db_mode) : false;
+  const bool use_v5 = use_nax && D == 32 && db_o_n2 && FlashV5NaxEnabled();
+  const int dq_warps =
+      use_nax ? (use_v5 ? ResolveNaxV5DqWarps(tv, db_mode, /*direct_pack4=*/false, B, N)
+                        : NaxDqWarps(tv, db_mode))
+              : kBgWarps;
+  const bool dq_dbuf = (use_nax && !use_v5) ? NaxDqDbuf(tv, db_mode) : false;
   const int nbg = (B + dq_warps - 1) / dq_warps;
-  const int drow_tgs = (B * N * H + 7) / 8;
   const long plane4 = (long(H) * long(N) * long(N) + 3) / 4;
   const int red_grid = static_cast<int>(((plane4 + 255) / 256) * 256);
 
-  auto Drow = GetDrowKernel(D, /*qkvg=*/false)(
-      {G, Y}, {{B, H, N}}, {mx::float32},
-      {drow_tgs * 256, 1, 1}, {256, 1, 1},
-      {}, std::nullopt, false, {})[0];
   auto biasT = mx::contiguous(mx::swapaxes(bias, -1, -2));
 
   std::vector<mx::array> dq_db, dkv;
-  if (use_nax) {
-    const auto& k = GetNaxKernels(D, /*qkvg=*/false);
+  if (use_v5) {
+    const NaxV5MmaMode mma_mode = ResolveNaxV5MmaMode();
     const int nblocks = (N + 16 * kDkvWarps - 1) / (16 * kDkvWarps);
     const int nq16 = (N + 15) / 16;
-    if (db_o_n2) {
-      const int nslabs = ResolveDbSlabs(nq16, H, nbg);
-      const auto& dq_k = GetNaxDqOn2VariantKernel(D, /*qkvg=*/false, dq_warps, dq_dbuf);
-      dq_db = dq_k({Q, K, V, G, L, Drow, mask, bias},
-                   {{B, N, H, D}, {nslabs, H, N, N}},
-                   {mx::bfloat16, mx::float32},
-                   {nq16 * dq_warps * 32, H, nslabs}, {dq_warps * 32, 1, 1},
-                   {}, std::nullopt, false, {});
-    } else {
-      dq_db = k.dq_legacy({Q, K, V, G, L, Drow, mask, bias},
-                          {{B, N, H, D}, {nbg, H, N, N}},
-                          {mx::bfloat16, mx::bfloat16},
-                          {nq16 * kBgWarps * 32, H, nbg}, {kBgWarps * 32, 1, 1},
-                          {}, std::nullopt, false, {});
-    }
-    dkv = k.dkv({Q, K, V, G, L, Drow, mask, biasT},
+    const int nslabs = ResolveDbSlabs(nq16, H, nbg);
+    const auto& dq_k = GetNaxDqV5Kernel(/*qkvg=*/false, /*batched=*/false,
+                                        dq_warps, /*fuse_drow=*/true, mma_mode);
+    dq_db = dq_k({Q, K, V, G, Y, L, mask, bias},
+                 {{B, N, H, D}, {nslabs, H, N, N}, {B, H, N}},
+                 {mx::bfloat16, mx::float32, mx::float32},
+                 {nq16 * dq_warps * 32, H, nslabs}, {dq_warps * 32, 1, 1},
+                 {{"SLABS", nslabs}}, std::nullopt, false, {});
+    const auto& dkv_k = GetNaxDkvV5Kernel(/*qkvg=*/false, /*batched=*/false, mma_mode);
+    dkv = dkv_k({Q, K, V, G, L, dq_db[2], mask, biasT},
                 {{B, N, H, D}, {B, N, H, D}},
                 {mx::bfloat16, mx::bfloat16},
                 {nblocks * kDkvWarps * 32, H, B}, {kDkvWarps * 32, 1, 1},
                 {}, std::nullopt, false, {});
   } else {
-    const auto& k = GetSgKernels(D, /*qkvg=*/false, SimdgroupBfloatAvailable());
-    const int nq8 = (N + 7) / 8;
-    const int nk32 = (N + 31) / 32;
-    if (db_o_n2) {
-      const int nslabs = ResolveDbSlabs(nq8, H, nbg);
-      dq_db = k.dq_on2({Q, K, V, G, L, Drow, mask, bias},
-                       {{B, N, H, D}, {nslabs, H, N, N}},
-                       {mx::bfloat16, mx::float32},
-                       {nq8 * 128, H, nslabs}, {128, 1, 1},
-                       {}, std::nullopt, false, {});
+    const int drow_tgs = (B * N * H + 7) / 8;
+    auto Drow = GetDrowKernel(D, /*qkvg=*/false)(
+        {G, Y}, {{B, H, N}}, {mx::float32},
+        {drow_tgs * 256, 1, 1}, {256, 1, 1},
+        {}, std::nullopt, false, {})[0];
+    if (use_nax) {
+      const auto& k = GetNaxKernels(D, /*qkvg=*/false);
+      const int nblocks = (N + 16 * kDkvWarps - 1) / (16 * kDkvWarps);
+      const int nq16 = (N + 15) / 16;
+      if (db_o_n2) {
+        const int nslabs = ResolveDbSlabs(nq16, H, nbg);
+        const auto& dq_k = GetNaxDqOn2VariantKernel(D, /*qkvg=*/false, dq_warps, dq_dbuf);
+        dq_db = dq_k({Q, K, V, G, L, Drow, mask, bias},
+                     {{B, N, H, D}, {nslabs, H, N, N}},
+                     {mx::bfloat16, mx::float32},
+                     {nq16 * dq_warps * 32, H, nslabs}, {dq_warps * 32, 1, 1},
+                     {}, std::nullopt, false, {});
+      } else {
+        dq_db = k.dq_legacy({Q, K, V, G, L, Drow, mask, bias},
+                            {{B, N, H, D}, {nbg, H, N, N}},
+                            {mx::bfloat16, mx::bfloat16},
+                            {nq16 * kBgWarps * 32, H, nbg}, {kBgWarps * 32, 1, 1},
+                            {}, std::nullopt, false, {});
+      }
+      dkv = k.dkv({Q, K, V, G, L, Drow, mask, biasT},
+                  {{B, N, H, D}, {B, N, H, D}},
+                  {mx::bfloat16, mx::bfloat16},
+                  {nblocks * kDkvWarps * 32, H, B}, {kDkvWarps * 32, 1, 1},
+                  {}, std::nullopt, false, {});
     } else {
-      dq_db = k.dq_legacy({Q, K, V, G, L, Drow, mask, bias},
-                          {{B, N, H, D}, {nbg, H, N, N}},
-                          {mx::bfloat16, mx::bfloat16},
-                          {nq8 * 128, H, nbg}, {128, 1, 1},
-                          {}, std::nullopt, false, {});
+      const auto& k = GetSgKernels(D, /*qkvg=*/false, SimdgroupBfloatAvailable());
+      const int nq8 = (N + 7) / 8;
+      const int nk32 = (N + 31) / 32;
+      if (db_o_n2) {
+        const int nslabs = ResolveDbSlabs(nq8, H, nbg);
+        dq_db = k.dq_on2({Q, K, V, G, L, Drow, mask, bias},
+                         {{B, N, H, D}, {nslabs, H, N, N}},
+                         {mx::bfloat16, mx::float32},
+                         {nq8 * 128, H, nslabs}, {128, 1, 1},
+                         {}, std::nullopt, false, {});
+      } else {
+        dq_db = k.dq_legacy({Q, K, V, G, L, Drow, mask, bias},
+                            {{B, N, H, D}, {nbg, H, N, N}},
+                            {mx::bfloat16, mx::bfloat16},
+                            {nq8 * 128, H, nbg}, {128, 1, 1},
+                            {}, std::nullopt, false, {});
+      }
+      dkv = k.dkv({Q, K, V, G, L, Drow, mask, biasT},
+                  {{B, N, H, D}, {B, N, H, D}},
+                  {mx::bfloat16, mx::bfloat16},
+                  {nk32 * 128, H, B}, {128, 1, 1},
+                  {}, std::nullopt, false, {});
     }
-    dkv = k.dkv({Q, K, V, G, L, Drow, mask, biasT},
-                {{B, N, H, D}, {B, N, H, D}},
-                {mx::bfloat16, mx::bfloat16},
-                {nk32 * 128, H, B}, {128, 1, 1},
-                {}, std::nullopt, false, {});
   }
 
   const auto& db_k = db_o_n2 ? GetDbF32Kernel() : GetDbBf16Kernel();
@@ -3363,23 +5711,34 @@ std::vector<mx::array> FlashTriAttnQkvgForward(const std::vector<mx::array>& xs)
   }
   std::vector<mx::array> outs;
   if (use_nax) {
-    const NaxTileVariant tv = ResolveNaxTileVariant();
-    if (UseV3Fwd(tv, N)) {
-      const auto& kf = GetNaxFwdV3Kernel(D, /*qkvg=*/true);
-      const int BQ = 32 * kFwdWarps;
+    if (D == 32 && FlashV5NaxEnabled()) {
+      const NaxV5MmaMode mma_mode = ResolveNaxV5MmaMode();
+      const auto& kf = GetNaxFwdV5Kernel(/*qkvg=*/true, /*batched=*/false, mma_mode);
+      const int BQ = (mma_mode == NaxV5MmaMode::kTensor32 ? 16 : 32) * kFwdWarps;
       const int nblocks = (N + BQ - 1) / BQ;
       outs = kf({QKVG, gb, mask, bias}, {{B, N, H, D}, {B, H, N, 2}},
                 {mx::bfloat16, mx::float32},
                 {nblocks * kFwdWarps * 32, H, B}, {kFwdWarps * 32, 1, 1},
                 {}, std::nullopt, false, {});
     } else {
-      const auto& k = GetNaxKernels(D, /*qkvg=*/true);
-      const int BQ = 16 * kFwdWarps;
-      const int nblocks = (N + BQ - 1) / BQ;
-      outs = k.fwd({QKVG, gb, mask, bias}, {{B, N, H, D}, {B, H, N, 2}},
-                   {mx::bfloat16, mx::float32},
-                   {nblocks * kFwdWarps * 32, H, B}, {kFwdWarps * 32, 1, 1},
-                   {}, std::nullopt, false, {});
+      const NaxTileVariant tv = ResolveNaxTileVariant();
+      if (UseV3Fwd(tv, N)) {
+        const auto& kf = GetNaxFwdV3Kernel(D, /*qkvg=*/true);
+        const int BQ = 32 * kFwdWarps;
+        const int nblocks = (N + BQ - 1) / BQ;
+        outs = kf({QKVG, gb, mask, bias}, {{B, N, H, D}, {B, H, N, 2}},
+                  {mx::bfloat16, mx::float32},
+                  {nblocks * kFwdWarps * 32, H, B}, {kFwdWarps * 32, 1, 1},
+                  {}, std::nullopt, false, {});
+      } else {
+        const auto& k = GetNaxKernels(D, /*qkvg=*/true);
+        const int BQ = 16 * kFwdWarps;
+        const int nblocks = (N + BQ - 1) / BQ;
+        outs = k.fwd({QKVG, gb, mask, bias}, {{B, N, H, D}, {B, H, N, 2}},
+                     {mx::bfloat16, mx::float32},
+                     {nblocks * kFwdWarps * 32, H, B}, {kFwdWarps * 32, 1, 1},
+                     {}, std::nullopt, false, {});
+      }
     }
   } else {
     const auto& k = GetSgKernels(D, /*qkvg=*/true, SimdgroupBfloatAvailable());
@@ -3418,24 +5777,75 @@ std::vector<mx::array> FlashTriAttnQkvgBackward(const std::vector<mx::array>& xs
   const DbMode db_mode = ResolveDbMode();
   const bool db_o_n2 = (db_mode == DbMode::kSlab);
   const NaxTileVariant tv = ResolveNaxTileVariant();
-  const int dq_warps = use_nax ? NaxDqWarps(tv, db_mode) : kBgWarps;
-  const bool dq_dbuf = use_nax ? NaxDqDbuf(tv, db_mode) : false;
+  const bool direct_pack4 = FlashDirectPack4Enabled(N, 1);
+  const bool use_v5 = use_nax && D == 32 && db_o_n2 && FlashV5NaxEnabled();
+  const int dq_warps =
+      use_nax ? (use_v5 ? ResolveNaxV5DqWarps(tv, db_mode, direct_pack4, B, N)
+                        : NaxDqWarps(tv, db_mode))
+              : kBgWarps;
+  const bool dq_dbuf = (use_nax && !use_v5) ? NaxDqDbuf(tv, db_mode) : false;
   const int nbg = (B + dq_warps - 1) / dq_warps;
-  const int drow_tgs = (B * N * H + 7) / 8;
   const long plane4 = (long(H) * long(N) * long(N) + 3) / 4;
   const int red_grid = static_cast<int>(((plane4 + 255) / 256) * 256);
-  const bool direct_pack4 = FlashDirectPack4Enabled(N, 1);
 
-  auto dg = GetDrowKernel(D, /*qkvg=*/true)(
-      {G_out, Y_gated, QKVG, gb},
-      {{B, H, N}, {B, N, H, D}, {B, N, H, D}},
-      {mx::float32, mx::bfloat16, mx::bfloat16},
-      {drow_tgs * 256, 1, 1}, {256, 1, 1},
-      {}, std::nullopt, false, {});
   auto biasT = mx::contiguous(mx::swapaxes(bias, -1, -2));
 
   const auto& db_k = db_o_n2 ? GetDbF32Kernel() : GetDbBf16Kernel();
   const bool db_tiny = (long(H) * long(N) * long(N) < 8);
+  if (use_v5 && !direct_pack4) {
+    const NaxV5MmaMode mma_mode = ResolveNaxV5MmaMode();
+    const int nblocks = (N + 16 * kDkvWarps - 1) / (16 * kDkvWarps);
+    const int nq16 = (N + 15) / 16;
+    const int nslabs = ResolveDbSlabs(nq16, H, nbg);
+    const int pack_grid = ((M * (HD / 4) + 255) / 256) * 256;
+    const auto& dq_k = GetNaxDqV5Kernel(/*qkvg=*/true, /*batched=*/false,
+                                        dq_warps, /*fuse_drow=*/true, mma_mode);
+    auto dq_db = dq_k({QKVG, gb, Y_gated, G_out, L, mask, bias},
+                      {{B, N, H, D}, {nslabs, H, N, N}, {B, H, N}, {B, N, H, D}, {B, N, H, D}},
+                      {mx::bfloat16, mx::float32, mx::float32, mx::bfloat16, mx::bfloat16},
+                      {nq16 * dq_warps * 32, H, nslabs}, {dq_warps * 32, 1, 1},
+                      {{"SLABS", nslabs}}, std::nullopt, false, {});
+    const auto& dkv_k = GetNaxDkvV5Kernel(/*qkvg=*/true, /*batched=*/false, mma_mode);
+    auto dkv = dkv_k({QKVG, dq_db[3], L, dq_db[2], mask, biasT},
+                     {{B, N, H, D}, {B, N, H, D}},
+                     {mx::bfloat16, mx::bfloat16},
+                     {nblocks * kDkvWarps * 32, H, B}, {kDkvWarps * 32, 1, 1},
+                     {}, std::nullopt, false, {});
+    auto dBias =
+        db_tiny
+            ? mx::astype(mx::sum(dq_db[1], 0), mx::bfloat16)
+            : db_k({dq_db[1]}, {{H, N, N}}, {mx::bfloat16},
+                   {red_grid, 1, 1}, {256, 1, 1},
+                   {}, std::nullopt, false, {})[0];
+    auto dQKVG_flat = GetPack4Kernel()(
+        {mx::reshape(dq_db[0], {M, HD}), mx::reshape(dkv[0], {M, HD}),
+         mx::reshape(dkv[1], {M, HD}), mx::reshape(dq_db[4], {M, HD})},
+        {{M, 4 * HD}}, {mx::bfloat16},
+        {pack_grid, 1, 1}, {256, 1, 1},
+        {}, std::nullopt, false, {})[0];
+    return {CastIfNeeded(mx::reshape(dQKVG_flat, {B, N, 4, H, D}), q_dt),
+            CastIfNeeded(dBias, bias_dt)};
+  }
+
+  std::vector<mx::array> dg;
+  if (use_v5) {
+    const int drow_tgs = (B * N * H + 31) / 32;  // D=32: 8 threads/row, 32 rows/TG
+    dg = GetDrowV5Kernel(D, /*qkvg=*/true, /*batched=*/false)(
+        {G_out, Y_gated, QKVG, gb},
+        {{B, H, N}, {B, N, H, D}, {B, N, H, D}},
+        {mx::float32, mx::bfloat16, mx::bfloat16},
+        {drow_tgs * 256, 1, 1}, {256, 1, 1},
+        {}, std::nullopt, false, {});
+  } else {
+    const int drow_tgs = (B * N * H + 7) / 8;
+    dg = GetDrowKernel(D, /*qkvg=*/true)(
+        {G_out, Y_gated, QKVG, gb},
+        {{B, H, N}, {B, N, H, D}, {B, N, H, D}},
+        {mx::float32, mx::bfloat16, mx::bfloat16},
+        {drow_tgs * 256, 1, 1}, {256, 1, 1},
+        {}, std::nullopt, false, {});
+  }
+
   if (direct_pack4) {
     std::vector<mx::array> combined;
     if (use_nax) {
@@ -3443,10 +5853,12 @@ std::vector<mx::array> FlashTriAttnQkvgBackward(const std::vector<mx::array>& xs
       const int nslabs = db_o_n2 ? ResolveDbSlabs(nq16, H, nbg) : nbg;
       const int gz_dq = nslabs;
       const int gz_dkv = nbg;
-      const auto& ck = GetNaxDirectPack4Kernel(
-          D, db_o_n2, dq_warps, dq_dbuf, /*batched=*/false);
       std::vector<std::pair<std::string, mx::fast::TemplateArg>> tpl;
       if (db_o_n2) tpl.push_back({"SLABS", nslabs});
+      const auto& ck =
+          use_v5 ? GetNaxDirectPack4V5Kernel(dq_warps, /*batched=*/false,
+                                             /*interleave_t=*/false, ResolveNaxV5MmaMode())
+                 : GetNaxDirectPack4Kernel(D, db_o_n2, dq_warps, dq_dbuf, /*batched=*/false);
       combined = ck({QKVG, dg[1], L, dg[0], mask, bias, biasT, dg[2]},
                     {{B, N, 4, H, D}, {nslabs, H, N, N}},
                     {mx::bfloat16, db_o_n2 ? mx::float32 : mx::bfloat16},
@@ -3589,23 +6001,34 @@ std::vector<mx::array> FlashTriAttnBatchedForward(const std::vector<mx::array>& 
   const int tb_total = T * B;
   std::vector<mx::array> outs;
   if (use_nax) {
-    const NaxTileVariant tv = ResolveNaxTileVariant();
-    if (UseV3Fwd(tv, N)) {
-      const auto& kf = GetNaxFwdV3BatchedKernel(D, /*qkvg=*/false);
-      const int BQ = 32 * kFwdWarps;
+    if (D == 32 && FlashV5NaxEnabled()) {
+      const NaxV5MmaMode mma_mode = ResolveNaxV5MmaMode();
+      const auto& kf = GetNaxFwdV5Kernel(/*qkvg=*/false, /*batched=*/true, mma_mode);
+      const int BQ = (mma_mode == NaxV5MmaMode::kTensor32 ? 16 : 32) * kFwdWarps;
       const int nblocks = (N + BQ - 1) / BQ;
       outs = kf({Q, K, V, mask, bias}, {{T, B, N, H, D}, {T, B, H, N, 2}},
                 {mx::bfloat16, mx::float32},
                 {nblocks * kFwdWarps * 32, H, tb_total}, {kFwdWarps * 32, 1, 1},
                 {}, std::nullopt, false, {});
     } else {
-      const auto& k = GetNaxBatchedKernels(D, /*qkvg=*/false);
-      const int BQ = 16 * kFwdWarps;
-      const int nblocks = (N + BQ - 1) / BQ;
-      outs = k.fwd({Q, K, V, mask, bias}, {{T, B, N, H, D}, {T, B, H, N, 2}},
-                   {mx::bfloat16, mx::float32},
-                   {nblocks * kFwdWarps * 32, H, tb_total}, {kFwdWarps * 32, 1, 1},
-                   {}, std::nullopt, false, {});
+      const NaxTileVariant tv = ResolveNaxTileVariant();
+      if (UseV3Fwd(tv, N)) {
+        const auto& kf = GetNaxFwdV3BatchedKernel(D, /*qkvg=*/false);
+        const int BQ = 32 * kFwdWarps;
+        const int nblocks = (N + BQ - 1) / BQ;
+        outs = kf({Q, K, V, mask, bias}, {{T, B, N, H, D}, {T, B, H, N, 2}},
+                  {mx::bfloat16, mx::float32},
+                  {nblocks * kFwdWarps * 32, H, tb_total}, {kFwdWarps * 32, 1, 1},
+                  {}, std::nullopt, false, {});
+      } else {
+        const auto& k = GetNaxBatchedKernels(D, /*qkvg=*/false);
+        const int BQ = 16 * kFwdWarps;
+        const int nblocks = (N + BQ - 1) / BQ;
+        outs = k.fwd({Q, K, V, mask, bias}, {{T, B, N, H, D}, {T, B, H, N, 2}},
+                     {mx::bfloat16, mx::float32},
+                     {nblocks * kFwdWarps * 32, H, tb_total}, {kFwdWarps * 32, 1, 1},
+                     {}, std::nullopt, false, {});
+      }
     }
   } else {
     const auto& k = GetSgBatchedKernels(D, /*qkvg=*/false, SimdgroupBfloatAvailable());
@@ -3678,68 +6101,92 @@ std::vector<mx::array> FlashTriAttnBatchedBackward(const std::vector<mx::array>&
   const DbMode db_mode = ResolveDbMode();
   const bool db_o_n2 = (db_mode == DbMode::kSlab);
   const NaxTileVariant tv = ResolveNaxTileVariant();
-  const int dq_warps = use_nax ? NaxDqWarps(tv, db_mode) : kBgWarps;
-  const bool dq_dbuf = use_nax ? NaxDqDbuf(tv, db_mode) : false;
+  const bool use_v5 = use_nax && D == 32 && db_o_n2 && FlashV5NaxEnabled();
+  const int dq_warps =
+      use_nax ? (use_v5 ? ResolveNaxV5DqWarps(tv, db_mode, /*direct_pack4=*/false, B, N)
+                        : NaxDqWarps(tv, db_mode))
+              : kBgWarps;
+  const bool dq_dbuf = (use_nax && !use_v5) ? NaxDqDbuf(tv, db_mode) : false;
   const int nbg = (B + dq_warps - 1) / dq_warps;
   const int tb_total = T * B;
-  const long drow_tgs = (long(tb_total) * long(N) * long(H) + 7) / 8;
   const long plane4 = (long(H) * long(N) * long(N) + 3) / 4;
   const int red_grid = static_cast<int>(((plane4 + 255) / 256) * 256);
 
-  auto Drow = GetDrowKernel(D, /*qkvg=*/false, /*batched=*/true)(
-      {G, Y}, {{T, B, H, N}}, {mx::float32},
-      {static_cast<int>(drow_tgs * 256), 1, 1}, {256, 1, 1},
-      {}, std::nullopt, false, {})[0];
   auto biasT = mx::contiguous(mx::swapaxes(bias, -1, -2));
 
   std::vector<mx::array> dq_db, dkv;
-  if (use_nax) {
-    const auto& k = GetNaxBatchedKernels(D, /*qkvg=*/false);
+  if (use_v5) {
+    const NaxV5MmaMode mma_mode = ResolveNaxV5MmaMode();
     const int nblocks = (N + 16 * kDkvWarps - 1) / (16 * kDkvWarps);
     const int nq16 = (N + 15) / 16;
-    if (db_o_n2) {
-      const int nslabs = ResolveDbSlabs(nq16, H, nbg, T);
-      const auto& dq_k = GetNaxDqOn2BatchedVariantKernel(D, /*qkvg=*/false, dq_warps, dq_dbuf);
-      dq_db = dq_k({Q, K, V, G, L, Drow, mask, bias},
-                   {{T, B, N, H, D}, {T, nslabs, H, N, N}},
-                   {mx::bfloat16, mx::float32},
-                   {nq16 * dq_warps * 32, H, T * nslabs}, {dq_warps * 32, 1, 1},
-                   {{"SLABS", nslabs}}, std::nullopt, false, {});
-    } else {
-      dq_db = k.dq_legacy({Q, K, V, G, L, Drow, mask, bias},
-                          {{T, B, N, H, D}, {T, nbg, H, N, N}},
-                          {mx::bfloat16, mx::bfloat16},
-                          {nq16 * kBgWarps * 32, H, T * nbg}, {kBgWarps * 32, 1, 1},
-                          {}, std::nullopt, false, {});
-    }
-    dkv = k.dkv({Q, K, V, G, L, Drow, mask, biasT},
+    const int nslabs = ResolveDbSlabs(nq16, H, nbg, T);
+    const auto& dq_k = GetNaxDqV5Kernel(/*qkvg=*/false, /*batched=*/true,
+                                        dq_warps, /*fuse_drow=*/true, mma_mode);
+    dq_db = dq_k({Q, K, V, G, Y, L, mask, bias},
+                 {{T, B, N, H, D}, {T, nslabs, H, N, N}, {T, B, H, N}},
+                 {mx::bfloat16, mx::float32, mx::float32},
+                 {nq16 * dq_warps * 32, H, T * nslabs}, {dq_warps * 32, 1, 1},
+                 {{"SLABS", nslabs}}, std::nullopt, false, {});
+    const auto& dkv_k = GetNaxDkvV5Kernel(/*qkvg=*/false, /*batched=*/true, mma_mode);
+    dkv = dkv_k({Q, K, V, G, L, dq_db[2], mask, biasT},
                 {{T, B, N, H, D}, {T, B, N, H, D}},
                 {mx::bfloat16, mx::bfloat16},
                 {nblocks * kDkvWarps * 32, H, tb_total}, {kDkvWarps * 32, 1, 1},
                 {}, std::nullopt, false, {});
   } else {
-    const auto& k = GetSgBatchedKernels(D, /*qkvg=*/false, SimdgroupBfloatAvailable());
-    const int nq8 = (N + 7) / 8;
-    const int nk32 = (N + 31) / 32;
-    if (db_o_n2) {
-      const int nslabs = ResolveDbSlabs(nq8, H, nbg, T);
-      dq_db = k.dq_on2({Q, K, V, G, L, Drow, mask, bias},
-                       {{T, B, N, H, D}, {T, nslabs, H, N, N}},
-                       {mx::bfloat16, mx::float32},
-                       {nq8 * 128, H, T * nslabs}, {128, 1, 1},
-                       {{"SLABS", nslabs}}, std::nullopt, false, {});
+    const long drow_tgs = (long(tb_total) * long(N) * long(H) + 7) / 8;
+    auto Drow = GetDrowKernel(D, /*qkvg=*/false, /*batched=*/true)(
+        {G, Y}, {{T, B, H, N}}, {mx::float32},
+        {static_cast<int>(drow_tgs * 256), 1, 1}, {256, 1, 1},
+        {}, std::nullopt, false, {})[0];
+    if (use_nax) {
+      const auto& k = GetNaxBatchedKernels(D, /*qkvg=*/false);
+      const int nblocks = (N + 16 * kDkvWarps - 1) / (16 * kDkvWarps);
+      const int nq16 = (N + 15) / 16;
+      if (db_o_n2) {
+        const int nslabs = ResolveDbSlabs(nq16, H, nbg, T);
+        const auto& dq_k = GetNaxDqOn2BatchedVariantKernel(D, /*qkvg=*/false, dq_warps, dq_dbuf);
+        dq_db = dq_k({Q, K, V, G, L, Drow, mask, bias},
+                     {{T, B, N, H, D}, {T, nslabs, H, N, N}},
+                     {mx::bfloat16, mx::float32},
+                     {nq16 * dq_warps * 32, H, T * nslabs}, {dq_warps * 32, 1, 1},
+                     {{"SLABS", nslabs}}, std::nullopt, false, {});
+      } else {
+        dq_db = k.dq_legacy({Q, K, V, G, L, Drow, mask, bias},
+                            {{T, B, N, H, D}, {T, nbg, H, N, N}},
+                            {mx::bfloat16, mx::bfloat16},
+                            {nq16 * kBgWarps * 32, H, T * nbg}, {kBgWarps * 32, 1, 1},
+                            {}, std::nullopt, false, {});
+      }
+      dkv = k.dkv({Q, K, V, G, L, Drow, mask, biasT},
+                  {{T, B, N, H, D}, {T, B, N, H, D}},
+                  {mx::bfloat16, mx::bfloat16},
+                  {nblocks * kDkvWarps * 32, H, tb_total}, {kDkvWarps * 32, 1, 1},
+                  {}, std::nullopt, false, {});
     } else {
-      dq_db = k.dq_legacy({Q, K, V, G, L, Drow, mask, bias},
-                          {{T, B, N, H, D}, {T, nbg, H, N, N}},
-                          {mx::bfloat16, mx::bfloat16},
-                          {nq8 * 128, H, T * nbg}, {128, 1, 1},
-                          {}, std::nullopt, false, {});
+      const auto& k = GetSgBatchedKernels(D, /*qkvg=*/false, SimdgroupBfloatAvailable());
+      const int nq8 = (N + 7) / 8;
+      const int nk32 = (N + 31) / 32;
+      if (db_o_n2) {
+        const int nslabs = ResolveDbSlabs(nq8, H, nbg, T);
+        dq_db = k.dq_on2({Q, K, V, G, L, Drow, mask, bias},
+                         {{T, B, N, H, D}, {T, nslabs, H, N, N}},
+                         {mx::bfloat16, mx::float32},
+                         {nq8 * 128, H, T * nslabs}, {128, 1, 1},
+                         {{"SLABS", nslabs}}, std::nullopt, false, {});
+      } else {
+        dq_db = k.dq_legacy({Q, K, V, G, L, Drow, mask, bias},
+                            {{T, B, N, H, D}, {T, nbg, H, N, N}},
+                            {mx::bfloat16, mx::bfloat16},
+                            {nq8 * 128, H, T * nbg}, {128, 1, 1},
+                            {}, std::nullopt, false, {});
+      }
+      dkv = k.dkv({Q, K, V, G, L, Drow, mask, biasT},
+                  {{T, B, N, H, D}, {T, B, N, H, D}},
+                  {mx::bfloat16, mx::bfloat16},
+                  {nk32 * 128, H, tb_total}, {128, 1, 1},
+                  {}, std::nullopt, false, {});
     }
-    dkv = k.dkv({Q, K, V, G, L, Drow, mask, biasT},
-                {{T, B, N, H, D}, {T, B, N, H, D}},
-                {mx::bfloat16, mx::bfloat16},
-                {nk32 * 128, H, tb_total}, {128, 1, 1},
-                {}, std::nullopt, false, {});
   }
 
   const auto& db_k = db_o_n2 ? GetDbF32BatchedKernel() : GetDbBf16BatchedKernel();
@@ -3795,23 +6242,34 @@ std::vector<mx::array> FlashTriAttnQkvgBatchedForward(const std::vector<mx::arra
   const int tb_total = T * B;
   std::vector<mx::array> outs;
   if (use_nax) {
-    const NaxTileVariant tv = ResolveNaxTileVariant();
-    if (UseV3Fwd(tv, N)) {
-      const auto& kf = GetNaxFwdV3BatchedKernel(D, /*qkvg=*/true);
-      const int BQ = 32 * kFwdWarps;
+    if (D == 32 && FlashV5NaxEnabled()) {
+      const NaxV5MmaMode mma_mode = ResolveNaxV5MmaMode();
+      const auto& kf = GetNaxFwdV5Kernel(/*qkvg=*/true, /*batched=*/true, mma_mode);
+      const int BQ = (mma_mode == NaxV5MmaMode::kTensor32 ? 16 : 32) * kFwdWarps;
       const int nblocks = (N + BQ - 1) / BQ;
       outs = kf({QKVG, gb, mask, bias}, {{T, B, N, H, D}, {T, B, H, N, 2}},
                 {mx::bfloat16, mx::float32},
                 {nblocks * kFwdWarps * 32, H, tb_total}, {kFwdWarps * 32, 1, 1},
                 {}, std::nullopt, false, {});
     } else {
-      const auto& k = GetNaxBatchedKernels(D, /*qkvg=*/true);
-      const int BQ = 16 * kFwdWarps;
-      const int nblocks = (N + BQ - 1) / BQ;
-      outs = k.fwd({QKVG, gb, mask, bias}, {{T, B, N, H, D}, {T, B, H, N, 2}},
-                   {mx::bfloat16, mx::float32},
-                   {nblocks * kFwdWarps * 32, H, tb_total}, {kFwdWarps * 32, 1, 1},
-                   {}, std::nullopt, false, {});
+      const NaxTileVariant tv = ResolveNaxTileVariant();
+      if (UseV3Fwd(tv, N)) {
+        const auto& kf = GetNaxFwdV3BatchedKernel(D, /*qkvg=*/true);
+        const int BQ = 32 * kFwdWarps;
+        const int nblocks = (N + BQ - 1) / BQ;
+        outs = kf({QKVG, gb, mask, bias}, {{T, B, N, H, D}, {T, B, H, N, 2}},
+                  {mx::bfloat16, mx::float32},
+                  {nblocks * kFwdWarps * 32, H, tb_total}, {kFwdWarps * 32, 1, 1},
+                  {}, std::nullopt, false, {});
+      } else {
+        const auto& k = GetNaxBatchedKernels(D, /*qkvg=*/true);
+        const int BQ = 16 * kFwdWarps;
+        const int nblocks = (N + BQ - 1) / BQ;
+        outs = k.fwd({QKVG, gb, mask, bias}, {{T, B, N, H, D}, {T, B, H, N, 2}},
+                     {mx::bfloat16, mx::float32},
+                     {nblocks * kFwdWarps * 32, H, tb_total}, {kFwdWarps * 32, 1, 1},
+                     {}, std::nullopt, false, {});
+      }
     }
   } else {
     const auto& k = GetSgBatchedKernels(D, /*qkvg=*/true, SimdgroupBfloatAvailable());
@@ -3879,24 +6337,75 @@ std::vector<mx::array> FlashTriAttnQkvgBatchedBackward(const std::vector<mx::arr
   const DbMode db_mode = ResolveDbMode();
   const bool db_o_n2 = (db_mode == DbMode::kSlab);
   const NaxTileVariant tv = ResolveNaxTileVariant();
-  const int dq_warps = use_nax ? NaxDqWarps(tv, db_mode) : kBgWarps;
-  const bool dq_dbuf = use_nax ? NaxDqDbuf(tv, db_mode) : false;
+  const bool direct_pack4 = FlashDirectPack4Enabled(N, T);
+  const bool use_v5 = use_nax && D == 32 && db_o_n2 && FlashV5NaxEnabled();
+  const int dq_warps =
+      use_nax ? (use_v5 ? ResolveNaxV5DqWarps(tv, db_mode, direct_pack4, B, N)
+                        : NaxDqWarps(tv, db_mode))
+              : kBgWarps;
+  const bool dq_dbuf = (use_nax && !use_v5) ? NaxDqDbuf(tv, db_mode) : false;
   const int nbg = (B + dq_warps - 1) / dq_warps;
-  const long drow_tgs = (long(tb_total) * long(N) * long(H) + 7) / 8;
   const long plane4 = (long(H) * long(N) * long(N) + 3) / 4;
   const int red_grid = static_cast<int>(((plane4 + 255) / 256) * 256);
-  const bool direct_pack4 = FlashDirectPack4Enabled(N, T);
 
-  auto dg = GetDrowKernel(D, /*qkvg=*/true, /*batched=*/true)(
-      {G_out, Y_gated, QKVG, gb},
-      {{T, B, H, N}, {T, B, N, H, D}, {T, B, N, H, D}},
-      {mx::float32, mx::bfloat16, mx::bfloat16},
-      {static_cast<int>(drow_tgs * 256), 1, 1}, {256, 1, 1},
-      {}, std::nullopt, false, {});
   auto biasT = mx::contiguous(mx::swapaxes(bias, -1, -2));
 
   const auto& db_k = db_o_n2 ? GetDbF32BatchedKernel() : GetDbBf16BatchedKernel();
   const bool db_tiny = (long(H) * long(N) * long(N) < 8);
+  if (use_v5 && !direct_pack4) {
+    const NaxV5MmaMode mma_mode = ResolveNaxV5MmaMode();
+    const int nblocks = (N + 16 * kDkvWarps - 1) / (16 * kDkvWarps);
+    const int nq16 = (N + 15) / 16;
+    const int nslabs = ResolveDbSlabs(nq16, H, nbg, T);
+    const int pack_grid = ((M * (HD / 4) + 255) / 256) * 256;
+    const auto& dq_k = GetNaxDqV5Kernel(/*qkvg=*/true, /*batched=*/true,
+                                        dq_warps, /*fuse_drow=*/true, mma_mode);
+    auto dq_db = dq_k({QKVG, gb, Y_gated, G_out, L, mask, bias},
+                      {{T, B, N, H, D}, {T, nslabs, H, N, N}, {T, B, H, N}, {T, B, N, H, D}, {T, B, N, H, D}},
+                      {mx::bfloat16, mx::float32, mx::float32, mx::bfloat16, mx::bfloat16},
+                      {nq16 * dq_warps * 32, H, T * nslabs}, {dq_warps * 32, 1, 1},
+                      {{"SLABS", nslabs}}, std::nullopt, false, {});
+    const auto& dkv_k = GetNaxDkvV5Kernel(/*qkvg=*/true, /*batched=*/true, mma_mode);
+    auto dkv = dkv_k({QKVG, dq_db[3], L, dq_db[2], mask, biasT},
+                     {{T, B, N, H, D}, {T, B, N, H, D}},
+                     {mx::bfloat16, mx::bfloat16},
+                     {nblocks * kDkvWarps * 32, H, tb_total}, {kDkvWarps * 32, 1, 1},
+                     {}, std::nullopt, false, {});
+    auto dBias =
+        db_tiny
+            ? mx::astype(mx::sum(dq_db[1], 1), mx::bfloat16)
+            : db_k({dq_db[1]}, {{T, H, N, N}}, {mx::bfloat16},
+                   {red_grid, T, 1}, {256, 1, 1},
+                   {}, std::nullopt, false, {})[0];
+    auto dQKVG_flat = GetPack4Kernel()(
+        {mx::reshape(dq_db[0], {M, HD}), mx::reshape(dkv[0], {M, HD}),
+         mx::reshape(dkv[1], {M, HD}), mx::reshape(dq_db[4], {M, HD})},
+        {{M, 4 * HD}}, {mx::bfloat16},
+        {pack_grid, 1, 1}, {256, 1, 1},
+        {}, std::nullopt, false, {})[0];
+    return {CastIfNeeded(mx::reshape(dQKVG_flat, {T, B, N, 4, H, D}), q_dt),
+            CastIfNeeded(dBias, bias_dt)};
+  }
+
+  std::vector<mx::array> dg;
+  if (use_v5) {
+    const long drow_tgs = (long(tb_total) * long(N) * long(H) + 31) / 32;  // D=32: 8 threads/row, 32 rows/TG
+    dg = GetDrowV5Kernel(D, /*qkvg=*/true, /*batched=*/true)(
+        {G_out, Y_gated, QKVG, gb},
+        {{T, B, H, N}, {T, B, N, H, D}, {T, B, N, H, D}},
+        {mx::float32, mx::bfloat16, mx::bfloat16},
+        {static_cast<int>(drow_tgs * 256), 1, 1}, {256, 1, 1},
+        {}, std::nullopt, false, {});
+  } else {
+    const long drow_tgs = (long(tb_total) * long(N) * long(H) + 7) / 8;
+    dg = GetDrowKernel(D, /*qkvg=*/true, /*batched=*/true)(
+        {G_out, Y_gated, QKVG, gb},
+        {{T, B, H, N}, {T, B, N, H, D}, {T, B, N, H, D}},
+        {mx::float32, mx::bfloat16, mx::bfloat16},
+        {static_cast<int>(drow_tgs * 256), 1, 1}, {256, 1, 1},
+        {}, std::nullopt, false, {});
+  }
+
   if (direct_pack4) {
     std::vector<mx::array> combined;
     if (use_nax) {
@@ -3906,10 +6415,13 @@ std::vector<mx::array> FlashTriAttnQkvgBatchedBackward(const std::vector<mx::arr
       const int gz_total = interleave_t
                                ? (T * (nslabs + nbg))
                                : (T * nslabs + (tb_total + dq_warps - 1) / dq_warps);
-      const auto& ck = GetNaxDirectPack4Kernel(
-          D, db_o_n2, dq_warps, dq_dbuf, /*batched=*/true, interleave_t);
       std::vector<std::pair<std::string, mx::fast::TemplateArg>> tpl;
       if (db_o_n2) tpl.push_back({"SLABS", nslabs});
+      const auto& ck =
+          use_v5 ? GetNaxDirectPack4V5Kernel(dq_warps, /*batched=*/true,
+                                             interleave_t, ResolveNaxV5MmaMode())
+                 : GetNaxDirectPack4Kernel(D, db_o_n2, dq_warps, dq_dbuf,
+                                           /*batched=*/true, interleave_t);
       combined = ck({QKVG, dg[1], L, dg[0], mask, bias, biasT, dg[2]},
                     {{T, B, N, 4, H, D}, {T, nslabs, H, N, N}},
                     {mx::bfloat16, db_o_n2 ? mx::float32 : mx::bfloat16},
