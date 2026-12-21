@@ -16,7 +16,13 @@ bool Metal4NaxAvailable();
 // simdgroup_bfloat8x8 on M3+ g15+, honoring MLX_METAL_GPU_ARCH overrides).
 bool SimdgroupFlashAvailable();
 
-// Flash Triangle Attention (D == 16 or 32, BF16 Q/K/V/mask/bias).
+// Returns true when deterministic O(N^2) FP32 dBslab Flash backward is enabled
+// (default ON; false only when overridden via METALJAX_FLASH_DB_MODE=cubic or
+// METALJAX_FLASH_DB_O_N2=0 with DB_MODE unset).
+bool FlashDbSlabEnabled();
+
+// Flash Triangle Attention (D == 16 or 32, BF16/FP16 Q/K/V/mask/bias; outputs
+// match declared input dtypes).
 // Dispatches to Metal 4 NAX on M5+ or portable simdgroup_matrix on M1-M4
 // (forceable on M5 via METALJAX_FORCE_SIMDGROUP_FLASH=1).
 // Inputs (fwd): Q[B,N,H,D], K[B,N,H,D], V[B,N,H,D], mask[Bm,1,1,N], bias[H,N,N]

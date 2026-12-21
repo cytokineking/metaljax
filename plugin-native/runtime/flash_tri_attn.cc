@@ -6,7 +6,8 @@
 // - Deterministic O(N^2) FP32 dBias slab reduction (dBslab[S,H,N,N], zero atomics,
 //   adaptive S, vectorized RMW + prefetch) with optional legacy BF16 dBpart cubic path
 //   (METALJAX_FLASH_DB_MODE=auto|slab|cubic, METALJAX_FLASH_DB_SLABS=auto|1..64).
-// - Tunable M5 NAX tile variants (METALJAX_FLASH_TILE_VARIANT=auto|base|v3|v3_all|dq8|v3_dq8|dq4_dbuf).
+// - Tunable M5 NAX tile variants (METALJAX_FLASH_TILE_VARIANT=auto|base|v3|v3_all|dq8|v3_dq8|dq4_dbuf;
+//   auto defaults to v3 for N > 128).
 // - Supports D in {16, 32}, separate Q/K/V and fused QKVG + Sigmoid-Gate,
 //   exact separate {row_m (natural units), inv_row_sum} normalizer L[B,H,N,2].
 #include "flash_tri_attn.h"
@@ -109,10 +110,12 @@ NaxTileVariant ResolveNaxTileVariant() {
   if (v == "dq8") return NaxTileVariant::kDq8;
   if (v == "v3_dq8") return NaxTileVariant::kV3Dq8;
   if (v == "dq4_dbuf" || v == "dbuf") return NaxTileVariant::kDq4Dbuf;
-  if (v.empty() && EnvFlagDefault("METALJAX_FLASH_V3_TILE", false)) {
-    return NaxTileVariant::kV3;
+  if (v.empty() && std::getenv("METALJAX_FLASH_V3_TILE") != nullptr) {
+    return EnvFlagDefault("METALJAX_FLASH_V3_TILE", true)
+               ? NaxTileVariant::kV3
+               : NaxTileVariant::kBase;
   }
-  return NaxTileVariant::kBase;
+  return NaxTileVariant::kV3;
 }
 
 bool UseV3Fwd(NaxTileVariant tv, int N) {
@@ -2250,6 +2253,10 @@ inline mx::array AsContigF32(const mx::array& a) {
   return mx::contiguous(b);
 }
 
+inline mx::array CastIfNeeded(const mx::array& a, mx::Dtype dt) {
+  return (a.dtype() == dt) ? a : mx::astype(a, dt);
+}
+
 // Returns true to use Metal 4 NAX, false to use portable simdgroup_matrix.
 bool SelectFlashBackend(int D, const char* op) {
   if (D != 16 && D != 32) {
@@ -2316,7 +2323,12 @@ bool SimdgroupFlashAvailable() {
   return true;
 }
 
+bool FlashDbSlabEnabled() {
+  return ResolveDbMode() == DbMode::kSlab;
+}
+
 std::vector<mx::array> FlashTriAttnForward(const std::vector<mx::array>& xs) {
+  const mx::Dtype q_dt = xs[0].dtype();
   mx::array Q = AsContigBf16(xs[0]);
   mx::array K = AsContigBf16(xs[1]);
   mx::array V = AsContigBf16(xs[2]);
@@ -2326,37 +2338,46 @@ std::vector<mx::array> FlashTriAttnForward(const std::vector<mx::array>& xs) {
   const int B = Q.shape(0), N = Q.shape(1), H = Q.shape(2), D = Q.shape(3);
   const bool use_nax = SelectFlashBackend(D, "FlashTriAttnForward");
   if (B == 0 || N == 0 || H == 0) {
-    return {mx::zeros({B, N, H, D}, mx::bfloat16), mx::zeros({B, H, N, 2}, mx::float32)};
+    return {mx::zeros({B, N, H, D}, q_dt), mx::zeros({B, H, N, 2}, mx::float32)};
   }
+  std::vector<mx::array> outs;
   if (use_nax) {
     const NaxTileVariant tv = ResolveNaxTileVariant();
     if (UseV3Fwd(tv, N)) {
       const auto& kf = GetNaxFwdV3Kernel(D, /*qkvg=*/false);
       const int BQ = 32 * kFwdWarps;
       const int nblocks = (N + BQ - 1) / BQ;
-      return kf({Q, K, V, mask, bias}, {{B, N, H, D}, {B, H, N, 2}},
+      outs = kf({Q, K, V, mask, bias}, {{B, N, H, D}, {B, H, N, 2}},
                 {mx::bfloat16, mx::float32},
                 {nblocks * kFwdWarps * 32, H, B}, {kFwdWarps * 32, 1, 1},
                 {}, std::nullopt, false, {});
+    } else {
+      const auto& k = GetNaxKernels(D, /*qkvg=*/false);
+      const int BQ = 16 * kFwdWarps;
+      const int nblocks = (N + BQ - 1) / BQ;
+      outs = k.fwd({Q, K, V, mask, bias}, {{B, N, H, D}, {B, H, N, 2}},
+                   {mx::bfloat16, mx::float32},
+                   {nblocks * kFwdWarps * 32, H, B}, {kFwdWarps * 32, 1, 1},
+                   {}, std::nullopt, false, {});
     }
-    const auto& k = GetNaxKernels(D, /*qkvg=*/false);
-    const int BQ = 16 * kFwdWarps;
-    const int nblocks = (N + BQ - 1) / BQ;
-    return k.fwd({Q, K, V, mask, bias}, {{B, N, H, D}, {B, H, N, 2}},
+  } else {
+    const auto& k = GetSgKernels(D, /*qkvg=*/false, SimdgroupBfloatAvailable());
+    const int nblocks = (N + 31) / 32;
+    outs = k.fwd({Q, K, V, mask, bias}, {{B, N, H, D}, {B, H, N, 2}},
                  {mx::bfloat16, mx::float32},
-                 {nblocks * kFwdWarps * 32, H, B}, {kFwdWarps * 32, 1, 1},
+                 {nblocks * 128, H, B}, {128, 1, 1},
                  {}, std::nullopt, false, {});
   }
-  const auto& k = GetSgKernels(D, /*qkvg=*/false, SimdgroupBfloatAvailable());
-  const int nblocks = (N + 31) / 32;
-  return k.fwd({Q, K, V, mask, bias}, {{B, N, H, D}, {B, H, N, 2}},
-               {mx::bfloat16, mx::float32},
-               {nblocks * 128, H, B}, {128, 1, 1},
-               {}, std::nullopt, false, {});
+  outs[0] = CastIfNeeded(outs[0], q_dt);
+  return outs;
 }
 
 std::vector<mx::array> FlashTriAttnBackward(const std::vector<mx::array>& xs) {
   // xs: Q, K, V, Y, L[B,H,N,2], G, mask, bias
+  const mx::Dtype q_dt = xs[0].dtype();
+  const mx::Dtype k_dt = xs[1].dtype();
+  const mx::Dtype v_dt = xs[2].dtype();
+  const mx::Dtype bias_dt = xs[7].dtype();
   mx::array Q = AsContigBf16(xs[0]);
   mx::array K = AsContigBf16(xs[1]);
   mx::array V = AsContigBf16(xs[2]);
@@ -2371,10 +2392,10 @@ std::vector<mx::array> FlashTriAttnBackward(const std::vector<mx::array>& xs) {
   const int B = Q.shape(0), N = Q.shape(1), H = Q.shape(2), D = Q.shape(3);
   const bool use_nax = SelectFlashBackend(D, "FlashTriAttnBackward");
   if (B == 0 || N == 0 || H == 0) {
-    return {mx::zeros({B, N, H, D}, mx::bfloat16),
-            mx::zeros({B, N, H, D}, mx::bfloat16),
-            mx::zeros({B, N, H, D}, mx::bfloat16),
-            mx::zeros({H, N, N}, mx::bfloat16)};
+    return {mx::zeros({B, N, H, D}, q_dt),
+            mx::zeros({B, N, H, D}, k_dt),
+            mx::zeros({B, N, H, D}, v_dt),
+            mx::zeros({H, N, N}, bias_dt)};
   }
   const DbMode db_mode = ResolveDbMode();
   const bool db_o_n2 = (db_mode == DbMode::kSlab);
@@ -2446,11 +2467,15 @@ std::vector<mx::array> FlashTriAttnBackward(const std::vector<mx::array>& xs) {
   auto dBias = db_k({dq_db[1]}, {{H, N, N}}, {mx::bfloat16},
                     {red_grid, 1, 1}, {256, 1, 1},
                     {}, std::nullopt, false, {})[0];
-  return {dq_db[0], dkv[0], dkv[1], dBias};
+  return {CastIfNeeded(dq_db[0], q_dt),
+          CastIfNeeded(dkv[0], k_dt),
+          CastIfNeeded(dkv[1], v_dt),
+          CastIfNeeded(dBias, bias_dt)};
 }
 
 std::vector<mx::array> FlashTriAttnQkvgForward(const std::vector<mx::array>& xs) {
   // xs: QKVG[B,N,4,H,D], gb[H,D], mask[Bm,1,1,N], bias[H,N,N]
+  const mx::Dtype q_dt = xs[0].dtype();
   mx::array QKVG = AsContigBf16(xs[0]);
   mx::array gb = AsContigBf16(xs[1]);
   mx::array mask = AsContigBf16(xs[2]);
@@ -2461,37 +2486,44 @@ std::vector<mx::array> FlashTriAttnQkvgForward(const std::vector<mx::array>& xs)
   const int B = QKVG.shape(0), N = QKVG.shape(1), H = QKVG.shape(3), D = QKVG.shape(4);
   const bool use_nax = SelectFlashBackend(D, "FlashTriAttnQkvgForward");
   if (B == 0 || N == 0 || H == 0) {
-    return {mx::zeros({B, N, H, D}, mx::bfloat16), mx::zeros({B, H, N, 2}, mx::float32)};
+    return {mx::zeros({B, N, H, D}, q_dt), mx::zeros({B, H, N, 2}, mx::float32)};
   }
+  std::vector<mx::array> outs;
   if (use_nax) {
     const NaxTileVariant tv = ResolveNaxTileVariant();
     if (UseV3Fwd(tv, N)) {
       const auto& kf = GetNaxFwdV3Kernel(D, /*qkvg=*/true);
       const int BQ = 32 * kFwdWarps;
       const int nblocks = (N + BQ - 1) / BQ;
-      return kf({QKVG, gb, mask, bias}, {{B, N, H, D}, {B, H, N, 2}},
+      outs = kf({QKVG, gb, mask, bias}, {{B, N, H, D}, {B, H, N, 2}},
                 {mx::bfloat16, mx::float32},
                 {nblocks * kFwdWarps * 32, H, B}, {kFwdWarps * 32, 1, 1},
                 {}, std::nullopt, false, {});
+    } else {
+      const auto& k = GetNaxKernels(D, /*qkvg=*/true);
+      const int BQ = 16 * kFwdWarps;
+      const int nblocks = (N + BQ - 1) / BQ;
+      outs = k.fwd({QKVG, gb, mask, bias}, {{B, N, H, D}, {B, H, N, 2}},
+                   {mx::bfloat16, mx::float32},
+                   {nblocks * kFwdWarps * 32, H, B}, {kFwdWarps * 32, 1, 1},
+                   {}, std::nullopt, false, {});
     }
-    const auto& k = GetNaxKernels(D, /*qkvg=*/true);
-    const int BQ = 16 * kFwdWarps;
-    const int nblocks = (N + BQ - 1) / BQ;
-    return k.fwd({QKVG, gb, mask, bias}, {{B, N, H, D}, {B, H, N, 2}},
+  } else {
+    const auto& k = GetSgKernels(D, /*qkvg=*/true, SimdgroupBfloatAvailable());
+    const int nblocks = (N + 31) / 32;
+    outs = k.fwd({QKVG, gb, mask, bias}, {{B, N, H, D}, {B, H, N, 2}},
                  {mx::bfloat16, mx::float32},
-                 {nblocks * kFwdWarps * 32, H, B}, {kFwdWarps * 32, 1, 1},
+                 {nblocks * 128, H, B}, {128, 1, 1},
                  {}, std::nullopt, false, {});
   }
-  const auto& k = GetSgKernels(D, /*qkvg=*/true, SimdgroupBfloatAvailable());
-  const int nblocks = (N + 31) / 32;
-  return k.fwd({QKVG, gb, mask, bias}, {{B, N, H, D}, {B, H, N, 2}},
-               {mx::bfloat16, mx::float32},
-               {nblocks * 128, H, B}, {128, 1, 1},
-               {}, std::nullopt, false, {});
+  outs[0] = CastIfNeeded(outs[0], q_dt);
+  return outs;
 }
 
 std::vector<mx::array> FlashTriAttnQkvgBackward(const std::vector<mx::array>& xs) {
   // xs: QKVG, gb, Y_gated, L[B,H,N,2], G_out, mask, bias
+  const mx::Dtype q_dt = xs[0].dtype();
+  const mx::Dtype bias_dt = xs[6].dtype();
   mx::array QKVG = AsContigBf16(xs[0]);
   mx::array gb = AsContigBf16(xs[1]);
   mx::array Y_gated = AsContigBf16(xs[2]);
@@ -2505,7 +2537,7 @@ std::vector<mx::array> FlashTriAttnQkvgBackward(const std::vector<mx::array>& xs
   const int B = QKVG.shape(0), N = QKVG.shape(1), H = QKVG.shape(3), D = QKVG.shape(4);
   const bool use_nax = SelectFlashBackend(D, "FlashTriAttnQkvgBackward");
   if (B == 0 || N == 0 || H == 0) {
-    return {mx::zeros({B, N, 4, H, D}, mx::bfloat16), mx::zeros({H, N, N}, mx::bfloat16)};
+    return {mx::zeros({B, N, 4, H, D}, q_dt), mx::zeros({H, N, N}, bias_dt)};
   }
   const int M = B * N, HD = H * D;
   const DbMode db_mode = ResolveDbMode();
@@ -2587,7 +2619,8 @@ std::vector<mx::array> FlashTriAttnQkvgBackward(const std::vector<mx::array>& xs
       {{M, 4 * HD}}, {mx::bfloat16},
       {pack_grid, 1, 1}, {256, 1, 1},
       {}, std::nullopt, false, {})[0];
-  return {mx::reshape(dQKVG_flat, {B, N, 4, H, D}), dBias};
+  return {CastIfNeeded(mx::reshape(dQKVG_flat, {B, N, 4, H, D}), q_dt),
+          CastIfNeeded(dBias, bias_dt)};
 }
 
 }  // namespace metaljax

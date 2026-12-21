@@ -492,10 +492,16 @@ __attribute__((visibility("default"))) size_t metaljax_get_peak_memory() {
 //   bit 4 (0x10): Flash Attention v2 ABI (L[B,H,N,2] natural-unit float2 normalizer, bf16 dBpart)
 //   bit 5 (0x20): Portable Apple7+ (M1-M5) simdgroup_matrix Flash Triangle Attention
 //                 (D=16/32, separate Q/K/V + fused QKVG+gate, v2 L[B,H,N,2] ABI)
+//   bit 6 (0x40): fbc6 deterministic O(N^2) FP32 dBslab Flash backward
+//                 (disabled only when METALJAX_FLASH_DB_MODE=cubic or
+//                  METALJAX_FLASH_DB_O_N2=0 with DB_MODE unset)
+constexpr uint32_t kCapFbc6On2Dbias = 0x40u;
+
 __attribute__((visibility("default"))) uint32_t metaljax_fbc_kernels_abi() {
   uint32_t caps = 0x1u | 0x4u;
   if (metaljax::Metal4NaxAvailable()) caps |= (0x2u | 0x8u | 0x10u);
   if (metaljax::SimdgroupFlashAvailable()) caps |= (0x10u | 0x20u);
+  if ((caps & 0x10u) && metaljax::FlashDbSlabEnabled()) caps |= kCapFbc6On2Dbias;
   return caps;
 }
 }

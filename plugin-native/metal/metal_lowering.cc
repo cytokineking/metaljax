@@ -10107,6 +10107,7 @@ void Lowering::AddMmPass(const std::vector<int>& outputs) {
   auto match_interim_bias = [&](const std::vector<int64_t>& interim,
                                 const std::vector<int64_t>& out_shape,
                                 int64_t b, int64_t m, int64_t n,
+                                bool allow_axis_split,
                                 std::vector<int64_t>& target) -> bool {
     const size_t r = out_shape.size();
     if (interim.size() != r || r == 0) return false;
@@ -10133,15 +10134,16 @@ void Lowering::AddMmPass(const std::vector<int>& outputs) {
       target = {1};
       return true;
     }
-    // 2. Suffix [N] bias -> [N] (covers all Haiku Linear layers).
+    // 2. Suffix [N] bias -> [N] (covers all Haiku Linear layers; invariant
+    //    under any reshape preserving the trailing product N).
     for (size_t s = 0; s < r; s++) {
       if (all_one(0, s) && all_eq(s, r) && safe_prod(out_shape, s, r) == n) {
         target = {n};
         return true;
       }
     }
-    // 3. Row bias [M, 1] when b == 1.
-    if (b == 1) {
+    // 3. Row bias [M, 1] when b == 1 (only when dot output shape is unchanged).
+    if (allow_axis_split && b == 1) {
       for (size_t s1 = 0; s1 < r; s1++) {
         for (size_t s2 = s1 + 1; s2 <= r; s2++) {
           if (all_one(0, s1) && all_eq(s1, s2) && all_one(s2, r) &&
@@ -10167,11 +10169,11 @@ void Lowering::AddMmPass(const std::vector<int>& outputs) {
         for (size_t s2 = s1; s2 <= r; s2++) {
           if (safe_prod(out_shape, s1, s2) != m) continue;
           if (safe_prod(out_shape, s2, r) != n) continue;
-          if (all_one(s1, s2) && all_eq(s2, r)) {
+          if (allow_axis_split && all_one(s1, s2) && all_eq(s2, r)) {
             target = {b, 1, n};
             return true;
           }
-          if (all_eq(s1, s2) && all_one(s2, r)) {
+          if (allow_axis_split && all_eq(s1, s2) && all_one(s2, r)) {
             target = {b, m, 1};
             return true;
           }
@@ -10185,27 +10187,47 @@ void Lowering::AddMmPass(const std::vector<int>& outputs) {
     return false;
   };
 
-  int64_t fused = 0, peeled = 0, exact = 0;
+  int64_t fused = 0, peeled = 0, exact = 0, reshaped = 0, cvt_peeled = 0;
   for (size_t i = 0; i < entries_.size(); i++) {
     Pending& add = entries_[i];
     if (!is_plain(add) || add.op != kAdd || add.ins.size() != 2) continue;
 
-    auto find_dot = [&](int slot) -> const Pending* {
+    auto find_dot = [&](int slot, bool& did_reshape) -> const Pending* {
+      did_reshape = false;
       if (slot < 0 || slot >= nslots_) return nullptr;
       if (uses[static_cast<size_t>(slot)] != 1) return nullptr;
       const int di = def[static_cast<size_t>(slot)];
       if (di < 0 || static_cast<size_t>(di) >= i) return nullptr;
       const Pending& p = entries_[static_cast<size_t>(di)];
-      if (!is_plain(p) || p.op != kDotGeneral || p.ins.size() != 2 ||
-          p.attrs.size() < 13)
-        return nullptr;
-      return &p;
+      if (is_plain(p) && p.op == kDotGeneral && p.ins.size() == 2 &&
+          p.attrs.size() >= 13) {
+        return &p;
+      }
+      // Also look through a single-use kReshape(kDotGeneral(lhs, rhs)).
+      if (is_plain(p) && p.op == kReshape && p.ins.size() == 1) {
+        const int inner_slot = p.ins[0];
+        if (inner_slot < 0 || inner_slot >= nslots_) return nullptr;
+        if (uses[static_cast<size_t>(inner_slot)] != 1) return nullptr;
+        const int inner_di = def[static_cast<size_t>(inner_slot)];
+        if (inner_di < 0 || inner_di >= di) return nullptr;
+        const Pending& dp = entries_[static_cast<size_t>(inner_di)];
+        if (!is_plain(dp) || dp.op != kDotGeneral || dp.ins.size() != 2 ||
+            dp.attrs.size() < 13)
+          return nullptr;
+        const std::vector<int64_t>* rs = shape_of_slot(slot);
+        const std::vector<int64_t>* as = shape_of_slot(add.outs[0]);
+        if (!rs || !as || *rs != *as) return nullptr;
+        did_reshape = true;
+        return &dp;
+      }
+      return nullptr;
     };
 
-    const Pending* dot = find_dot(add.ins[0]);
+    bool dot_reshaped = false;
+    const Pending* dot = find_dot(add.ins[0], dot_reshaped);
     int bias_slot = add.ins[1];
     if (!dot) {
-      dot = find_dot(add.ins[1]);
+      dot = find_dot(add.ins[1], dot_reshaped);
       bias_slot = add.ins[0];
     }
     if (!dot) continue;
@@ -10226,13 +10248,15 @@ void Lowering::AddMmPass(const std::vector<int>& outputs) {
     const int64_t k = da[p++];
     const int64_t n = da[p++];
     const int64_t out_dt_code = da[p++];
+    const size_t out_rank_pos = p;
     const int64_t out_rank = da[p++];
     if (out_rank <= 0 || p + static_cast<size_t>(out_rank) + 5 != da.size())
       continue;
-    std::vector<int64_t> out_shape(
+    const size_t tail_pos = p + static_cast<size_t>(out_rank);
+    std::vector<int64_t> dot_out_shape(
         da.begin() + static_cast<std::ptrdiff_t>(p),
-        da.begin() + static_cast<std::ptrdiff_t>(p + out_rank));
-    p += static_cast<size_t>(out_rank);
+        da.begin() + static_cast<std::ptrdiff_t>(tail_pos));
+    p = tail_pos;
     const int64_t kind = da[p++];
     p++;  // chunk
     const int64_t bside = da[p++];
@@ -10244,31 +10268,58 @@ void Lowering::AddMmPass(const std::vector<int>& outputs) {
     if (m > std::numeric_limits<int64_t>::max() / n) continue;
     const int64_t mn = m * n;
     if (b > std::numeric_limits<int64_t>::max() / mn) continue;
-    if (safe_prod(out_shape, 0, out_shape.size()) != b * mn) continue;
+    if (safe_prod(dot_out_shape, 0, dot_out_shape.size()) != b * mn) continue;
+    std::vector<int64_t> match_shape = dot_out_shape;
+    if (dot_reshaped) {
+      const std::vector<int64_t>* as = shape_of_slot(add.outs[0]);
+      if (!as || as->empty() || safe_prod(*as, 0, as->size()) != b * mn)
+        continue;
+      match_shape = *as;
+    }
+    const int64_t match_rank = static_cast<int64_t>(match_shape.size());
 
     // Require identical real floating dtype across lhs, rhs, dot_out, add_out.
     auto dt_it = code_to_name->find(out_dt_code);
     const std::string* l_dt = dtype_of_slot(dot->ins[0]);
     const std::string* r_dt = dtype_of_slot(dot->ins[1]);
+    const std::string* dot_out_dt = dtype_of_slot(dot->outs[0]);
     const std::string* add_dt = dtype_of_slot(add.outs[0]);
     const std::string* b_dt = dtype_of_slot(bias_slot);
     if (dt_it == code_to_name->end() || !is_real_float_name(dt_it->second))
       continue;
     const std::string& dt = dt_it->second;
-    if (!l_dt || !r_dt || !add_dt || !b_dt || *l_dt != dt || *r_dt != dt ||
-        *add_dt != dt || *b_dt != dt)
+    if (!l_dt || !r_dt || !dot_out_dt || !add_dt || !b_dt || *l_dt != dt ||
+        *r_dt != dt || *dot_out_dt != dt || *add_dt != dt || *b_dt != dt)
       continue;
 
     int raw_bias = bias_slot;
     bool did_peel = false;
+    bool did_cvt_peel = false;
     std::vector<int64_t> bias_target;
 
-    // Attempt to peel a non-transposing kBroadcastInDim on bias so mx::addmm
-    // receives the compact bias vector directly.
-    const int bdef = (bias_slot >= 0 && bias_slot < nslots_)
-                         ? def[static_cast<size_t>(bias_slot)]
-                         : -1;
+    // Attempt to peel a non-transposing kBroadcastInDim (optionally wrapped in
+    // a plain real-float kConvert) on bias so mx::addmm receives the compact
+    // bias vector directly instead of materializing/converting [M, N].
+    int bdef = (bias_slot >= 0 && bias_slot < nslots_)
+                   ? def[static_cast<size_t>(bias_slot)]
+                   : -1;
+    size_t bdef_limit = i;
+    bool via_convert = false;
     if (bdef >= 0 && static_cast<size_t>(bdef) < i) {
+      const Pending& cp = entries_[static_cast<size_t>(bdef)];
+      if (is_plain(cp) && cp.op == kConvert && cp.ins.size() == 1 &&
+          cp.attrs.size() == 2 && cp.attrs[1] == 0 &&
+          cp.attrs[0] == out_dt_code) {
+        const std::string* cp_in_dt = dtype_of_slot(cp.ins[0]);
+        if (cp_in_dt && is_real_float_name(*cp_in_dt) && cp.ins[0] >= 0 &&
+            cp.ins[0] < nslots_) {
+          bdef_limit = static_cast<size_t>(bdef);
+          bdef = def[static_cast<size_t>(cp.ins[0])];
+          via_convert = true;
+        }
+      }
+    }
+    if (bdef >= 0 && static_cast<size_t>(bdef) < bdef_limit) {
       const Pending& bp = entries_[static_cast<size_t>(bdef)];
       if (is_plain(bp) && bp.op == kBroadcastInDim && bp.ins.size() == 1 &&
           bp.attrs.size() >= 3 && bp.attrs[0] == 0) {
@@ -10276,7 +10327,7 @@ void Lowering::AddMmPass(const std::vector<int>& outputs) {
         const size_t or_pos = static_cast<size_t>(2 + ir);
         if (ir >= 0 && or_pos < bp.attrs.size()) {
           const int64_t orank = bp.attrs[or_pos];
-          if (orank == out_rank &&
+          if (orank == match_rank &&
               bp.attrs.size() == or_pos + 1 + static_cast<size_t>(2 * orank)) {
             const size_t int_off = or_pos + 1;
             const size_t out_off = int_off + static_cast<size_t>(orank);
@@ -10287,12 +10338,16 @@ void Lowering::AddMmPass(const std::vector<int>& outputs) {
             for (int64_t d = 0; d < orank; d++)
               out_eq = out_eq &&
                        bp.attrs[out_off + static_cast<size_t>(d)] ==
-                           out_shape[static_cast<size_t>(d)];
+                           match_shape[static_cast<size_t>(d)];
             const std::string* rb_dt = dtype_of_slot(bp.ins[0]);
             const std::vector<int64_t>* rb_sh = shape_of_slot(bp.ins[0]);
+            const bool dt_ok = rb_dt && (via_convert ? is_real_float_name(*rb_dt)
+                                                     : (*rb_dt == dt));
             std::vector<int64_t> cand_target;
-            if (out_eq && rb_dt && *rb_dt == dt && rb_sh &&
-                match_interim_bias(interim, out_shape, b, m, n, cand_target)) {
+            if (out_eq && dt_ok && rb_sh &&
+                match_interim_bias(interim, match_shape, b, m, n,
+                                   /*allow_axis_split=*/!dot_reshaped,
+                                   cand_target)) {
               const int64_t rb_prod = safe_prod(*rb_sh, 0, rb_sh->size());
               const int64_t tg_prod =
                   safe_prod(cand_target, 0, cand_target.size());
@@ -10300,6 +10355,7 @@ void Lowering::AddMmPass(const std::vector<int>& outputs) {
                 raw_bias = bp.ins[0];
                 bias_target = std::move(cand_target);
                 did_peel = true;
+                did_cvt_peel = via_convert;
               }
             }
           }
@@ -10309,7 +10365,7 @@ void Lowering::AddMmPass(const std::vector<int>& outputs) {
 
     if (!did_peel) {
       const std::vector<int64_t>* bs = shape_of_slot(bias_slot);
-      if (!bs || *bs != out_shape) continue;
+      if (!bs || *bs != match_shape) continue;
       if (b == 1) {
         bias_target = {m, n};
       } else {
@@ -10319,10 +10375,22 @@ void Lowering::AddMmPass(const std::vector<int>& outputs) {
 
     // Rewrite add in-place to kAddMm(lhs, rhs, raw_bias).
     // DcePass runs immediately afterwards and drops the orphaned dot (and any
-    // peeled kBroadcastInDim whose use count hits zero).
+    // peeled kReshape / kConvert / kBroadcastInDim whose use count hits zero).
     const int lhs_slot = dot->ins[0];
     const int rhs_slot = dot->ins[1];
-    std::vector<int64_t> na = da;
+    std::vector<int64_t> na;
+    if (dot_reshaped) {
+      na.reserve(out_rank_pos + 1 + match_shape.size() + (da.size() - tail_pos) +
+                 1 + bias_target.size());
+      na.insert(na.end(), da.begin(),
+                da.begin() + static_cast<std::ptrdiff_t>(out_rank_pos));
+      na.push_back(match_rank);
+      na.insert(na.end(), match_shape.begin(), match_shape.end());
+      na.insert(na.end(), da.begin() + static_cast<std::ptrdiff_t>(tail_pos),
+                da.end());
+    } else {
+      na = da;
+    }
     na.push_back(static_cast<int64_t>(bias_target.size()));
     na.insert(na.end(), bias_target.begin(), bias_target.end());
     add.op = kAddMm;
@@ -10334,13 +10402,17 @@ void Lowering::AddMmPass(const std::vector<int>& outputs) {
     } else {
       exact++;
     }
+    if (dot_reshaped) reshaped++;
+    if (did_cvt_peel) cvt_peeled++;
   }
   if (kDebug && fused > 0) {
     std::fprintf(stderr,
                  "[metaljax-native] addmm_fused=%lld (bcast_peeled=%lld "
-                 "exact=%lld)\n",
+                 "cvt_peeled=%lld reshaped=%lld exact=%lld)\n",
                  static_cast<long long>(fused),
                  static_cast<long long>(peeled),
+                 static_cast<long long>(cvt_peeled),
+                 static_cast<long long>(reshaped),
                  static_cast<long long>(exact));
   }
 }

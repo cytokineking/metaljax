@@ -626,6 +626,21 @@ std::vector<mx::array> HaikuLayerNormForward(const std::vector<mx::array>& xs) {
   mx::array eps = mx::contiguous(
       mx::reshape(xs[3].dtype() == mx::float32 ? xs[3] : mx::astype(xs[3], mx::float32), {1}));
 
+  // MLX fast::metal_kernel declares input buffers with size() < 8 in Metal's
+  // `constant` address space rather than `device`. Route tiny shapes through
+  // exact two-pass FP32 MLX ops (zero overhead for M >= 4 && C >= 8).
+  if (M < 4 || C < 8) {
+    mx::array xf = (x2d.dtype() == mx::float32) ? x2d : mx::astype(x2d, mx::float32);
+    mx::array mean = mx::mean(xf, /*axis=*/-1, /*keepdims=*/true);
+    mx::array diff = mx::subtract(xf, mean);
+    mx::array var = mx::mean(mx::multiply(diff, diff), /*axis=*/-1, /*keepdims=*/true);
+    mx::array rstd = mx::rsqrt(mx::add(var, eps));
+    mx::array y2d = mx::add(mx::multiply(mx::multiply(diff, rstd), scale), offset);
+    if (y2d.dtype() != dt) y2d = mx::astype(y2d, dt);
+    mx::array stats2d = mx::concatenate({mean, rstd}, /*axis=*/-1);
+    return {mx::reshape(y2d, orig_shape), mx::reshape(stats2d, stats_shape)};
+  }
+
   const auto& k = GetLnKernels();
   const bool vec4 = UseHaikuLnVec4() && ((C & 3) == 0);
   std::vector<mx::array> outs;
@@ -680,6 +695,28 @@ std::vector<mx::array> HaikuLayerNormBackward(const std::vector<mx::array>& xs,
   mx::array dy2d = mx::reshape(
       mx::contiguous(xs[3].dtype() == kdt ? xs[3] : mx::astype(xs[3], kdt)),
       {static_cast<int>(M), C});
+
+  // MLX fast::metal_kernel declares input buffers with size() < 8 in Metal's
+  // `constant` address space (e.g. stats[M,2] for M < 4, x/dy for M*C < 8,
+  // scale for C < 8). Route tiny shapes through exact FP32 MLX ops.
+  if (M < 4 || C < 8) {
+    mx::array xf = (x2d.dtype() == mx::float32) ? x2d : mx::astype(x2d, mx::float32);
+    mx::array dyf = (dy2d.dtype() == mx::float32) ? dy2d : mx::astype(dy2d, mx::float32);
+    mx::array mean = mx::slice(stats2d, {0, 0}, {static_cast<int>(M), 1});
+    mx::array rstd = mx::slice(stats2d, {0, 1}, {static_cast<int>(M), 2});
+    mx::array xhat = mx::multiply(mx::subtract(xf, mean), rstd);
+    mx::array gs = mx::multiply(dyf, scale);
+    mx::array c1 = mx::mean(gs, /*axis=*/-1, /*keepdims=*/true);
+    mx::array c2 = mx::mean(mx::multiply(gs, xhat), /*axis=*/-1, /*keepdims=*/true);
+    mx::array dx2d = mx::multiply(
+        rstd, mx::subtract(mx::subtract(gs, c1), mx::multiply(xhat, c2)));
+    if (dx2d.dtype() != dt) dx2d = mx::astype(dx2d, dt);
+    mx::array dscale = need_param_grads ? mx::sum(mx::multiply(dyf, xhat), 0)
+                                        : mx::zeros({C}, mx::float32);
+    mx::array doffset = need_param_grads ? mx::sum(dyf, 0)
+                                         : mx::zeros({C}, mx::float32);
+    return {mx::reshape(dx2d, orig_shape), dscale, doffset};
+  }
 
   const auto& k = GetLnKernels();
   const bool vec4 = UseHaikuLnVec4() && ((C & 3) == 0);
