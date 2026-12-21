@@ -147,12 +147,21 @@ inline bool bad_f4(float4 v) {
 inline float amax_f4(float4 v) {
   return fmax(fmax(fabs(v[0]), fabs(v[1])), fmax(fabs(v[2]), fabs(v[3])));
 }
-inline int8_t quant_i8_div(float v, float sc) {
-  return int8_t(clamp(rint(v / sc), -127.0f, 127.0f));
+inline float safe_inv_scale_checked(float amax, bool row_bad) {
+  if (row_bad || !isfinite(amax) || !(amax > 0.0f)) return 0.0f;
+  float inv_s = 127.0f / amax;
+  return isfinite(inv_s) ? inv_s : 0.0f;
 }
-inline i8x4 quant_f4_div(float4 v, float sc) {
-  return i8x4(quant_i8_div(v[0], sc), quant_i8_div(v[1], sc),
-              quant_i8_div(v[2], sc), quant_i8_div(v[3], sc));
+inline float safe_scale_checked(float amax, bool row_bad) {
+  if (row_bad || !isfinite(amax)) return as_type<float>(0x7fc00000u);
+  return (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+}
+inline int8_t quant_i8_mul(float v, float inv_sc) {
+  return int8_t(clamp(rint(v * inv_sc), -127.0f, 127.0f));
+}
+inline i8x4 quant_f4_mul(float4 v, float inv_sc) {
+  return i8x4(quant_i8_mul(v[0], inv_sc), quant_i8_mul(v[1], inv_sc),
+              quant_i8_mul(v[2], inv_sc), quant_i8_mul(v[3], inv_sc));
 }
 )MSL";
 
@@ -1168,8 +1177,7 @@ const mx::fast::CustomKernelFunction& GetHaikuLnQuantI8Kernel(
   ss << "const uint M = uint(x_shape[0]);\n"
      << "const uint C = uint(x_shape[1]);\n"
      << "const float eps_val = eps_arr[0];\n"
-     << "const float invC = 1.0f / float(C);\n"
-     << "const float kQuietNan = as_type<float>(0x7fc00000u);\n";
+     << "const float invC = 1.0f / float(C);\n";
   if (wide) {
     ss << "const uint row = threadgroup_position_in_grid.x;\n"
        << "if (row >= M) return;\n"
@@ -1211,15 +1219,15 @@ const mx::fast::CustomKernelFunction& GetHaikuLnQuantI8Kernel(
        << "threadgroup_barrier(mem_flags::mem_threadgroup);\n"
        << "const float row_amax = fmax(fmax(sm_amax[0], sm_amax[1]), fmax(sm_amax[2], sm_amax[3]));\n"
        << "const bool row_bad = ((sm_bad[0] | sm_bad[1] | sm_bad[2] | sm_bad[3]) != 0u) || !isfinite(row_amax);\n"
-       << "float sc = (row_amax > 0.0f) ? (row_amax * (1.0f / 127.0f)) : 1.0f;\n"
-       << "if (!isfinite(sc) || !(sc > 0.0f)) sc = 1.0f;\n"
-       << "if (tid == 0u) row_scale[row] = row_bad ? kQuietNan : sc;\n"
+       << "const float sc = safe_scale_checked(row_amax, row_bad);\n"
+       << "const float inv_sc = safe_inv_scale_checked(row_amax, row_bad);\n"
+       << "if (tid == 0u) row_scale[row] = sc;\n"
        << "for (uint j = tid * 4u; j < C; j += 512u) {\n"
        << "  if (row_bad) {\n"
        << "    *(device i8x4*)(qr + j) = i8x4(int8_t(0), int8_t(0), int8_t(0), int8_t(0));\n"
        << "  } else {\n"
        << "    float4 yi = (load_f4(xr + j) - mean) * rstd * load_f4(gamma + j) + load_f4(beta + j);\n"
-       << "    *(device i8x4*)(qr + j) = quant_f4_div(yi, sc);\n"
+       << "    *(device i8x4*)(qr + j) = quant_f4_mul(yi, inv_sc);\n"
        << "  }\n"
        << "}\n";
   } else if (vec4) {
@@ -1239,11 +1247,11 @@ const mx::fast::CustomKernelFunction& GetHaikuLnQuantI8Kernel(
        << "  bool bad = !isfinite(mean) || !isfinite(rstd) || !isfinite(yi[0]) || !isfinite(yi[1]);\n"
        << "  float amax = simd_max(fmax(fabs(yi[0]), fabs(yi[1])));\n"
        << "  bool row_bad = simd_any(bad) || !isfinite(amax);\n"
-       << "  float sc = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 1.0f;\n"
-       << "  if (!isfinite(sc) || !(sc > 0.0f)) sc = 1.0f;\n"
-       << "  if (lane == 0u) row_scale[row] = row_bad ? kQuietNan : sc;\n"
+       << "  const float sc = safe_scale_checked(amax, row_bad);\n"
+       << "  const float inv_sc = safe_inv_scale_checked(amax, row_bad);\n"
+       << "  if (lane == 0u) row_scale[row] = sc;\n"
        << "  *(device i8x2*)(qr + j) = row_bad ? i8x2(int8_t(0), int8_t(0))\n"
-       << "      : i8x2(quant_i8_div(yi[0], sc), quant_i8_div(yi[1], sc));\n"
+       << "      : i8x2(quant_i8_mul(yi[0], inv_sc), quant_i8_mul(yi[1], inv_sc));\n"
        << "  return;\n"
        << "}\n"
        << "if (C == 128u) {\n"
@@ -1256,11 +1264,11 @@ const mx::fast::CustomKernelFunction& GetHaikuLnQuantI8Kernel(
        << "  bool bad = !isfinite(mean) || !isfinite(rstd) || bad_f4(yi);\n"
        << "  float amax = simd_max(amax_f4(yi));\n"
        << "  bool row_bad = simd_any(bad) || !isfinite(amax);\n"
-       << "  float sc = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 1.0f;\n"
-       << "  if (!isfinite(sc) || !(sc > 0.0f)) sc = 1.0f;\n"
-       << "  if (lane == 0u) row_scale[row] = row_bad ? kQuietNan : sc;\n"
+       << "  const float sc = safe_scale_checked(amax, row_bad);\n"
+       << "  const float inv_sc = safe_inv_scale_checked(amax, row_bad);\n"
+       << "  if (lane == 0u) row_scale[row] = sc;\n"
        << "  *(device i8x4*)(qr + j) = row_bad ? i8x4(int8_t(0), int8_t(0), int8_t(0), int8_t(0))\n"
-       << "      : quant_f4_div(yi, sc);\n"
+       << "      : quant_f4_mul(yi, inv_sc);\n"
        << "  return;\n"
        << "}\n"
        << "if (C == 256u) {\n"
@@ -1277,11 +1285,11 @@ const mx::fast::CustomKernelFunction& GetHaikuLnQuantI8Kernel(
        << "  bool bad = !isfinite(mean) || !isfinite(rstd) || bad_f4(y0) || bad_f4(y1);\n"
        << "  float amax = simd_max(fmax(amax_f4(y0), amax_f4(y1)));\n"
        << "  bool row_bad = simd_any(bad) || !isfinite(amax);\n"
-       << "  float sc = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 1.0f;\n"
-       << "  if (!isfinite(sc) || !(sc > 0.0f)) sc = 1.0f;\n"
-       << "  if (lane == 0u) row_scale[row] = row_bad ? kQuietNan : sc;\n"
-       << "  *(device i8x4*)(qr + j0) = row_bad ? i8x4(int8_t(0), int8_t(0), int8_t(0), int8_t(0)) : quant_f4_div(y0, sc);\n"
-       << "  *(device i8x4*)(qr + j1) = row_bad ? i8x4(int8_t(0), int8_t(0), int8_t(0), int8_t(0)) : quant_f4_div(y1, sc);\n"
+       << "  const float sc = safe_scale_checked(amax, row_bad);\n"
+       << "  const float inv_sc = safe_inv_scale_checked(amax, row_bad);\n"
+       << "  if (lane == 0u) row_scale[row] = sc;\n"
+       << "  *(device i8x4*)(qr + j0) = row_bad ? i8x4(int8_t(0), int8_t(0), int8_t(0), int8_t(0)) : quant_f4_mul(y0, inv_sc);\n"
+       << "  *(device i8x4*)(qr + j1) = row_bad ? i8x4(int8_t(0), int8_t(0), int8_t(0), int8_t(0)) : quant_f4_mul(y1, inv_sc);\n"
        << "  return;\n"
        << "}\n"
        << "if (C == 384u) {\n"
@@ -1302,12 +1310,12 @@ const mx::fast::CustomKernelFunction& GetHaikuLnQuantI8Kernel(
        << "  bool bad = !isfinite(mean) || !isfinite(rstd) || bad_f4(y0) || bad_f4(y1) || bad_f4(y2);\n"
        << "  float amax = simd_max(fmax(fmax(amax_f4(y0), amax_f4(y1)), amax_f4(y2)));\n"
        << "  bool row_bad = simd_any(bad) || !isfinite(amax);\n"
-       << "  float sc = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 1.0f;\n"
-       << "  if (!isfinite(sc) || !(sc > 0.0f)) sc = 1.0f;\n"
-       << "  if (lane == 0u) row_scale[row] = row_bad ? kQuietNan : sc;\n"
-       << "  *(device i8x4*)(qr + j0) = row_bad ? i8x4(int8_t(0), int8_t(0), int8_t(0), int8_t(0)) : quant_f4_div(y0, sc);\n"
-       << "  *(device i8x4*)(qr + j1) = row_bad ? i8x4(int8_t(0), int8_t(0), int8_t(0), int8_t(0)) : quant_f4_div(y1, sc);\n"
-       << "  *(device i8x4*)(qr + j2) = row_bad ? i8x4(int8_t(0), int8_t(0), int8_t(0), int8_t(0)) : quant_f4_div(y2, sc);\n"
+       << "  const float sc = safe_scale_checked(amax, row_bad);\n"
+       << "  const float inv_sc = safe_inv_scale_checked(amax, row_bad);\n"
+       << "  if (lane == 0u) row_scale[row] = sc;\n"
+       << "  *(device i8x4*)(qr + j0) = row_bad ? i8x4(int8_t(0), int8_t(0), int8_t(0), int8_t(0)) : quant_f4_mul(y0, inv_sc);\n"
+       << "  *(device i8x4*)(qr + j1) = row_bad ? i8x4(int8_t(0), int8_t(0), int8_t(0), int8_t(0)) : quant_f4_mul(y1, inv_sc);\n"
+       << "  *(device i8x4*)(qr + j2) = row_bad ? i8x4(int8_t(0), int8_t(0), int8_t(0), int8_t(0)) : quant_f4_mul(y2, inv_sc);\n"
        << "  return;\n"
        << "}\n"
        << "if (C <= 512u) {\n"
@@ -1324,12 +1332,12 @@ const mx::fast::CustomKernelFunction& GetHaikuLnQuantI8Kernel(
        << "  }\n"
        << "  amax = simd_max(amax);\n"
        << "  bool row_bad = simd_any(bad) || !isfinite(amax);\n"
-       << "  float sc = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 1.0f;\n"
-       << "  if (!isfinite(sc) || !(sc > 0.0f)) sc = 1.0f;\n"
-       << "  if (lane == 0u) row_scale[row] = row_bad ? kQuietNan : sc;\n"
+       << "  const float sc = safe_scale_checked(amax, row_bad);\n"
+       << "  const float inv_sc = safe_inv_scale_checked(amax, row_bad);\n"
+       << "  if (lane == 0u) row_scale[row] = sc;\n"
        << "  k = 0u;\n"
        << "  for (uint j = lane * 4u; j < C; j += 128u, ++k)\n"
-       << "    *(device i8x4*)(qr + j) = row_bad ? i8x4(int8_t(0), int8_t(0), int8_t(0), int8_t(0)) : quant_f4_div(vx[k], sc);\n"
+       << "    *(device i8x4*)(qr + j) = row_bad ? i8x4(int8_t(0), int8_t(0), int8_t(0), int8_t(0)) : quant_f4_mul(vx[k], inv_sc);\n"
        << "  return;\n"
        << "}\n"
        << "float s = 0.0f;\n"
@@ -1345,15 +1353,15 @@ const mx::fast::CustomKernelFunction& GetHaikuLnQuantI8Kernel(
        << "}\n"
        << "amax = simd_max(amax);\n"
        << "bool row_bad = simd_any(bad) || !isfinite(amax);\n"
-       << "float sc = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 1.0f;\n"
-       << "if (!isfinite(sc) || !(sc > 0.0f)) sc = 1.0f;\n"
-       << "if (lane == 0u) row_scale[row] = row_bad ? kQuietNan : sc;\n"
+       << "const float sc = safe_scale_checked(amax, row_bad);\n"
+       << "const float inv_sc = safe_inv_scale_checked(amax, row_bad);\n"
+       << "if (lane == 0u) row_scale[row] = sc;\n"
        << "for (uint j = lane * 4u; j < C; j += 128u) {\n"
        << "  if (row_bad) {\n"
        << "    *(device i8x4*)(qr + j) = i8x4(int8_t(0), int8_t(0), int8_t(0), int8_t(0));\n"
        << "  } else {\n"
        << "    float4 yi = (load_f4(xr + j) - mean) * rstd * load_f4(gamma + j) + load_f4(beta + j);\n"
-       << "    *(device i8x4*)(qr + j) = quant_f4_div(yi, sc);\n"
+       << "    *(device i8x4*)(qr + j) = quant_f4_mul(yi, inv_sc);\n"
        << "  }\n"
        << "}\n";
   } else {
@@ -1377,12 +1385,12 @@ const mx::fast::CustomKernelFunction& GetHaikuLnQuantI8Kernel(
        << "  }\n"
        << "  amax = simd_max(amax);\n"
        << "  bool row_bad = simd_any(bad) || !isfinite(amax);\n"
-       << "  float sc = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 1.0f;\n"
-       << "  if (!isfinite(sc) || !(sc > 0.0f)) sc = 1.0f;\n"
-       << "  if (lane == 0u) row_scale[row] = row_bad ? kQuietNan : sc;\n"
+       << "  const float sc = safe_scale_checked(amax, row_bad);\n"
+       << "  const float inv_sc = safe_inv_scale_checked(amax, row_bad);\n"
+       << "  if (lane == 0u) row_scale[row] = sc;\n"
        << "  k = 0u;\n"
        << "  for (uint j = lane; j < C; j += 32u, ++k)\n"
-       << "    qr[j] = row_bad ? int8_t(0) : quant_i8_div(vx[k], sc);\n"
+       << "    qr[j] = row_bad ? int8_t(0) : quant_i8_mul(vx[k], inv_sc);\n"
        << "  return;\n"
        << "}\n"
        << "float s = 0.0f;\n"
@@ -1398,14 +1406,14 @@ const mx::fast::CustomKernelFunction& GetHaikuLnQuantI8Kernel(
        << "}\n"
        << "amax = simd_max(amax);\n"
        << "bool row_bad = simd_any(bad) || !isfinite(amax);\n"
-       << "float sc = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 1.0f;\n"
-       << "if (!isfinite(sc) || !(sc > 0.0f)) sc = 1.0f;\n"
-       << "if (lane == 0u) row_scale[row] = row_bad ? kQuietNan : sc;\n"
+       << "const float sc = safe_scale_checked(amax, row_bad);\n"
+       << "const float inv_sc = safe_inv_scale_checked(amax, row_bad);\n"
+       << "if (lane == 0u) row_scale[row] = sc;\n"
        << "for (uint j = lane; j < C; j += 32u) {\n"
        << "  if (row_bad) qr[j] = int8_t(0);\n"
        << "  else {\n"
        << "    float yi = (float(xr[j]) - mean) * rstd * float(gamma[j]) + float(beta[j]);\n"
-       << "    qr[j] = quant_i8_div(yi, sc);\n"
+       << "    qr[j] = quant_i8_mul(yi, inv_sc);\n"
        << "  }\n"
        << "}\n";
   }
@@ -1989,18 +1997,20 @@ std::vector<mx::array> HaikuLnQuantI8Forward(
     mx::array amax = mx::max(mx::abs(y), /*axis=*/-1, /*keepdims=*/true);
     mx::array zero = mx::array(0.0f, mx::float32);
     mx::array one = mx::array(1.0f, mx::float32);
+    mx::array pos = mx::greater(amax, zero);
     mx::array sc_raw = mx::where(
-        mx::greater(amax, zero),
-        mx::multiply(amax, mx::array(1.0f / 127.0f, mx::float32)),
-        one);
-    mx::array sc_safe = mx::where(
-        mx::logical_and(mx::isfinite(sc_raw), mx::greater(sc_raw, zero)),
-        sc_raw, one);
+        pos, mx::divide(amax, mx::array(127.0f, mx::float32)), zero);
     mx::array bad_row = mx::logical_not(
         mx::logical_and(row_finite, mx::isfinite(amax)));
     mx::array nan_val = mx::array(std::numeric_limits<float>::quiet_NaN(), mx::float32);
-    mx::array row_scale = mx::where(bad_row, nan_val, sc_safe);
-    mx::array qf = mx::clip(mx::round(mx::divide(y, sc_safe)),
+    mx::array row_scale = mx::where(bad_row, nan_val, sc_raw);
+    mx::array safe_amax = mx::where(pos, amax, one);
+    mx::array inv_raw = mx::where(
+        mx::logical_and(mx::logical_not(bad_row), pos),
+        mx::divide(mx::array(127.0f, mx::float32), safe_amax),
+        zero);
+    mx::array inv_scale = mx::where(mx::isfinite(inv_raw), inv_raw, zero);
+    mx::array qf = mx::clip(mx::round(mx::multiply(y, inv_scale)),
                             mx::array(-127.0f, mx::float32),
                             mx::array(127.0f, mx::float32));
     mx::array qi8 = mx::astype(mx::where(bad_row, zero, qf), mx::int8);

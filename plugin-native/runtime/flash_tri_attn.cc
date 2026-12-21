@@ -15,7 +15,7 @@
 // - Outer-batched T >= 1 entrypoints (FlashTriAttn*Batched*) with independent
 //   mask[t], bias[t], gb[t], and dBslab[t,S,H,N,N] -> dBias[t,H,N,N] per trajectory
 //   (METALJAX_FLASH_BATCHED_INTERLEAVE=0 default; =1 enables T-interleaving).
-// - Wave 5 M5 NAX D=32 path (METALJAX_FLASH_V5_NAX=1 default; =0 reverts to fbc7.1;
+// - Wave 5 M5 NAX D=32 path (METALJAX_FLASH_V5_NAX=0 default -> fbc7.1; =1 opts in;
 //   METALJAX_FLASH_V5_MMA=fast16|tensor32, METALJAX_FLASH_V5_DQ_WARPS=auto|4|8):
 //   log2-domain online softmax + fast::exp2 sigmoid, mode::multiply / single-call
 //   K=32 matmul2d, prefetched bf16x4 bias/mask, fused drow prologue in dq_on2,
@@ -1602,7 +1602,7 @@ std::string MakeNaxDirectPack4Body(int D, bool db_o_n2, int bg_warps, bool dbuf,
 }
 
 // ============================================================================
-// Wave 5 M5 NAX D=32 Kernels (METALJAX_FLASH_V5_NAX=1 default; =0 -> fbc7.1)
+// Wave 5 M5 NAX D=32 Kernels (METALJAX_FLASH_V5_NAX=0 default -> fbc7.1; =1 opts in)
 // ============================================================================
 // Two selectable MMA backends via METALJAX_FLASH_V5_MMA=fast16|tensor32:
 // - fast16 (default): verified nax_coord register layout, mode::multiply on
@@ -5447,7 +5447,7 @@ bool FlashDirectPack4Enabled(int N, int /*T*/) {
 }
 
 bool FlashV5NaxEnabled() {
-  return EnvFlagDefault("METALJAX_FLASH_V5_NAX", true);
+  return EnvFlagDefault("METALJAX_FLASH_V5_NAX", false);
 }
 
 namespace {
