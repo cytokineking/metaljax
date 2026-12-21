@@ -7156,6 +7156,16 @@ absl::Status Lowering::LowerCustomCall(mlir::Operation* op) {
       RETURN_IF_ERROR(check_shape(op->getResult(0), x_ty.getShape(), "out"));
       RETURN_IF_ERROR(check_shape(op->getResult(1), mask_shape, "relu_mask"));
       RETURN_IF_ERROR(check_u32(op->getResult(1), "relu_mask"));
+      const std::string cfg = BackendConfig(op);
+      int64_t need_mask = !op->getResult(1).use_empty() ? 1 : 0;
+      if (cfg == "0" || cfg == "need_mask=0") {
+        need_mask = 0;
+      } else if (cfg == "1" || cfg == "need_mask=1") {
+        need_mask = 1;
+      } else if (!cfg.empty()) {
+        return Decline(absl::StrCat("custom call ", target, " invalid backend_config"));
+      }
+      attrs.push_back(need_mask);
     } else {
       RETURN_IF_ERROR(check_shape(op->getOperand(5), mask_shape, "relu_mask"));
       RETURN_IF_ERROR(check_u32(op->getOperand(5), "relu_mask"));
@@ -7275,6 +7285,266 @@ absl::Status Lowering::LowerCustomCall(mlir::Operation* op) {
     RETURN_IF_ERROR(CheckValue(op->getResult(0)));
     outs.push_back(Bind(op->getResult(0)));
     Emit(opcode, std::move(ins), std::move(outs), {}, std::nullopt,
+         ResultBytes(op));
+    return absl::OkStatus();
+  }
+  if (target == "metaljax_pair_transition_int8_fwd" ||
+      target == "metaljax_pair_transition_int8_bwd") {
+    const bool bwd = (target == "metaljax_pair_transition_int8_bwd");
+    const unsigned want_in = bwd ? 6 : 7;
+    const unsigned want_out = bwd ? 1 : 2;
+    if (op->getNumOperands() != want_in || op->getNumResults() != want_out)
+      return Decline(absl::StrCat("custom call ", target, " arity mismatch"));
+    auto check_dt = [&](mlir::Value val, mx::Dtype want,
+                        const char* label) -> absl::Status {
+      auto ty = mlir::dyn_cast<mlir::RankedTensorType>(val.getType());
+      auto dt = ty ? MxDtypeOf(ty.getElementType()) : std::nullopt;
+      if (!dt || *dt != want)
+        return Decline(absl::StrCat("custom call ", target, " invalid ", label, " dtype"));
+      return absl::OkStatus();
+    };
+    auto check_shape = [&](mlir::Value val, llvm::ArrayRef<int64_t> want,
+                           const char* label) -> absl::Status {
+      auto ty = mlir::dyn_cast<mlir::RankedTensorType>(val.getType());
+      if (!ty || !ty.hasStaticShape() || ty.getShape() != want)
+        return Decline(absl::StrCat("custom call ", target, " invalid ", label, " shape"));
+      return absl::OkStatus();
+    };
+    std::vector<int64_t> attrs;
+    if (!bwd) {
+      auto x_ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(0).getType());
+      auto w1_ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(1).getType());
+      auto s1_ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(2).getType());
+      auto b1_ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(3).getType());
+      auto w2_ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(4).getType());
+      auto s2_ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(5).getType());
+      auto b2_ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(6).getType());
+      if (!x_ty || !x_ty.hasStaticShape() || x_ty.getRank() < 1 ||
+          !w1_ty || !w1_ty.hasStaticShape() || w1_ty.getRank() != 2 ||
+          !s1_ty || !s1_ty.hasStaticShape() || !b1_ty || !b1_ty.hasStaticShape() ||
+          !w2_ty || !w2_ty.hasStaticShape() || w2_ty.getRank() != 2 ||
+          !s2_ty || !s2_ty.hasStaticShape() || !b2_ty || !b2_ty.hasStaticShape())
+        return Decline(absl::StrCat("custom call ", target, " invalid operand shape"));
+      const int64_t C = x_ty.getDimSize(x_ty.getRank() - 1);
+      const int64_t H = w1_ty.getDimSize(0);
+      if (w1_ty.getDimSize(1) != C || s1_ty.getNumElements() != H ||
+          b1_ty.getNumElements() != H || w2_ty.getDimSize(0) != C ||
+          w2_ty.getDimSize(1) != H || s2_ty.getNumElements() != C ||
+          b2_ty.getNumElements() != C)
+        return Decline(absl::StrCat("custom call ", target, " dimension mismatch"));
+      std::vector<int64_t> mask_shape(x_ty.getShape().begin(), x_ty.getShape().end() - 1);
+      mask_shape.push_back((H + 31) / 32);
+      RETURN_IF_ERROR(check_dt(op->getOperand(0), mx::bfloat16, "x"));
+      RETURN_IF_ERROR(check_dt(op->getOperand(1), mx::int8, "w1_i8"));
+      RETURN_IF_ERROR(check_dt(op->getOperand(2), mx::float32, "s1"));
+      RETURN_IF_ERROR(check_dt(op->getOperand(3), mx::bfloat16, "b1"));
+      RETURN_IF_ERROR(check_dt(op->getOperand(4), mx::int8, "w2_i8"));
+      RETURN_IF_ERROR(check_dt(op->getOperand(5), mx::float32, "s2"));
+      RETURN_IF_ERROR(check_dt(op->getOperand(6), mx::bfloat16, "b2"));
+      RETURN_IF_ERROR(check_shape(op->getResult(0), x_ty.getShape(), "y"));
+      RETURN_IF_ERROR(check_dt(op->getResult(0), mx::bfloat16, "y"));
+      RETURN_IF_ERROR(check_shape(op->getResult(1), mask_shape, "mask_bits"));
+      RETURN_IF_ERROR(check_dt(op->getResult(1), mx::uint32, "mask_bits"));
+      const std::string cfg = BackendConfig(op);
+      int64_t need_mask = !op->getResult(1).use_empty() ? 1 : 0;
+      if (cfg == "0" || cfg == "need_mask=0") {
+        need_mask = 0;
+      } else if (cfg == "1" || cfg == "need_mask=1") {
+        need_mask = 1;
+      } else if (!cfg.empty()) {
+        return Decline(absl::StrCat("custom call ", target, " invalid backend_config"));
+      }
+      attrs.push_back(need_mask);
+    } else {
+      auto dy_ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(0).getType());
+      auto w2t_ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(2).getType());
+      auto s2t_ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(3).getType());
+      auto w1t_ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(4).getType());
+      auto s1t_ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(5).getType());
+      if (!dy_ty || !dy_ty.hasStaticShape() || dy_ty.getRank() < 1 ||
+          !w2t_ty || !w2t_ty.hasStaticShape() || w2t_ty.getRank() != 2 ||
+          !s2t_ty || !s2t_ty.hasStaticShape() ||
+          !w1t_ty || !w1t_ty.hasStaticShape() || w1t_ty.getRank() != 2 ||
+          !s1t_ty || !s1t_ty.hasStaticShape())
+        return Decline(absl::StrCat("custom call ", target, " invalid operand shape"));
+      const int64_t C = dy_ty.getDimSize(dy_ty.getRank() - 1);
+      const int64_t H = w2t_ty.getDimSize(0);
+      if (w2t_ty.getDimSize(1) != C || s2t_ty.getNumElements() != H ||
+          w1t_ty.getDimSize(0) != C || w1t_ty.getDimSize(1) != H ||
+          s1t_ty.getNumElements() != C)
+        return Decline(absl::StrCat("custom call ", target, " dimension mismatch"));
+      std::vector<int64_t> mask_shape(dy_ty.getShape().begin(), dy_ty.getShape().end() - 1);
+      mask_shape.push_back((H + 31) / 32);
+      RETURN_IF_ERROR(check_dt(op->getOperand(0), mx::bfloat16, "dy"));
+      RETURN_IF_ERROR(check_shape(op->getOperand(1), mask_shape, "mask_bits"));
+      RETURN_IF_ERROR(check_dt(op->getOperand(1), mx::uint32, "mask_bits"));
+      RETURN_IF_ERROR(check_dt(op->getOperand(2), mx::int8, "w2t_i8"));
+      RETURN_IF_ERROR(check_dt(op->getOperand(3), mx::float32, "s2t"));
+      RETURN_IF_ERROR(check_dt(op->getOperand(4), mx::int8, "w1t_i8"));
+      RETURN_IF_ERROR(check_dt(op->getOperand(5), mx::float32, "s1t"));
+      RETURN_IF_ERROR(check_shape(op->getResult(0), dy_ty.getShape(), "dx"));
+      RETURN_IF_ERROR(check_dt(op->getResult(0), mx::bfloat16, "dx"));
+    }
+    ASSIGN_OR_RETURN(
+        int opcode,
+        Opcode(bwd ? "metaljax.pair_transition_int8_bwd"
+                   : "metaljax.pair_transition_int8_fwd"));
+    std::vector<int> ins, outs;
+    ins.reserve(want_in);
+    outs.reserve(want_out);
+    for (mlir::Value v : op->getOperands()) {
+      ASSIGN_OR_RETURN(int s, Slot(v));
+      ins.push_back(s);
+    }
+    for (mlir::Value r : op->getResults()) {
+      RETURN_IF_ERROR(CheckValue(r));
+      outs.push_back(Bind(r));
+    }
+    Emit(opcode, std::move(ins), std::move(outs), std::move(attrs), std::nullopt,
+         ResultBytes(op));
+    return absl::OkStatus();
+  }
+  if (target == "metaljax_int8_nax_linear_prequant" ||
+      target == "metaljax_int8_nax_linear_i8_in") {
+    const bool i8_in = (target == "metaljax_int8_nax_linear_i8_in");
+    const unsigned want_in = i8_in ? 5 : 4;
+    if (op->getNumOperands() != want_in || op->getNumResults() != 1)
+      return Decline(absl::StrCat("custom call ", target, " arity mismatch"));
+    auto is_fp = [](mlir::RankedTensorType ty) {
+      auto dt = MxDtypeOf(ty.getElementType());
+      return dt && (*dt == mx::bfloat16 || *dt == mx::float16 || *dt == mx::float32);
+    };
+    auto x_ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(0).getType());
+    const unsigned w_idx = i8_in ? 2 : 1;
+    auto w_ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(w_idx).getType());
+    auto ws_ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(w_idx + 1).getType());
+    auto b_ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(w_idx + 2).getType());
+    auto y_ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(0).getType());
+    if (!x_ty || !x_ty.hasStaticShape() || x_ty.getRank() < 1 ||
+        !w_ty || !w_ty.hasStaticShape() || w_ty.getRank() != 2 ||
+        !ws_ty || !ws_ty.hasStaticShape() || ws_ty.getRank() != 1 ||
+        !b_ty || !b_ty.hasStaticShape() || b_ty.getRank() != 1 ||
+        !y_ty || !y_ty.hasStaticShape() || y_ty.getRank() != x_ty.getRank())
+      return Decline(absl::StrCat("custom call ", target, " invalid tensor rank"));
+    auto w_dt = MxDtypeOf(w_ty.getElementType());
+    auto ws_dt = MxDtypeOf(ws_ty.getElementType());
+    auto y_dt = MxDtypeOf(y_ty.getElementType());
+    if (!w_dt || *w_dt != mx::int8 || !ws_dt || *ws_dt != mx::float32 ||
+        !is_fp(b_ty) || !y_dt || *y_dt != mx::bfloat16)
+      return Decline(absl::StrCat("custom call ", target, " invalid dtype"));
+    const int64_t K = x_ty.getDimSize(x_ty.getRank() - 1);
+    const int64_t N = w_ty.getDimSize(0);
+    if (w_ty.getDimSize(1) != K || ws_ty.getDimSize(0) != N || b_ty.getDimSize(0) != N)
+      return Decline(absl::StrCat("custom call ", target, " shape mismatch"));
+    std::vector<int64_t> want_y(x_ty.getShape().begin(), x_ty.getShape().end() - 1);
+    want_y.push_back(N);
+    if (y_ty.getShape() != llvm::ArrayRef<int64_t>(want_y))
+      return Decline(absl::StrCat("custom call ", target, " output shape mismatch"));
+    if (i8_in) {
+      auto x_dt = MxDtypeOf(x_ty.getElementType());
+      auto xs_ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(1).getType());
+      auto xs_dt = xs_ty ? MxDtypeOf(xs_ty.getElementType()) : std::nullopt;
+      if (!x_dt || *x_dt != mx::int8 || !xs_ty || !xs_ty.hasStaticShape() ||
+          !xs_dt || *xs_dt != mx::float32)
+        return Decline(absl::StrCat("custom call ", target, " invalid x_i8/x_scale"));
+      if (x_ty.getRank() == 1) {
+        if (xs_ty.getNumElements() != 1)
+          return Decline(absl::StrCat("custom call ", target, " x_scale shape mismatch"));
+      } else if (xs_ty.getShape() != x_ty.getShape().drop_back()) {
+        return Decline(absl::StrCat("custom call ", target, " x_scale shape mismatch"));
+      }
+    } else if (!is_fp(x_ty)) {
+      return Decline(absl::StrCat("custom call ", target, " invalid x dtype"));
+    }
+    const std::string cfg = BackendConfig(op);
+    int64_t apply_relu = 0;
+    if (cfg == "1" || cfg == "apply_relu=1") {
+      apply_relu = 1;
+    } else if (!cfg.empty() && cfg != "0" && cfg != "apply_relu=0") {
+      return Decline(absl::StrCat("custom call ", target, " invalid backend_config"));
+    }
+    ASSIGN_OR_RETURN(
+        int opcode,
+        Opcode(i8_in ? "metaljax.int8_nax_linear_i8_in"
+                     : "metaljax.int8_nax_linear_prequant"));
+    std::vector<int> ins, outs;
+    ins.reserve(want_in);
+    outs.reserve(1);
+    for (mlir::Value v : op->getOperands()) {
+      ASSIGN_OR_RETURN(int s, Slot(v));
+      ins.push_back(s);
+    }
+    RETURN_IF_ERROR(CheckValue(op->getResult(0)));
+    outs.push_back(Bind(op->getResult(0)));
+    Emit(opcode, std::move(ins), std::move(outs), {apply_relu}, std::nullopt,
+         ResultBytes(op));
+    return absl::OkStatus();
+  }
+  if (target == "metaljax_int8_nax_bmm") {
+    if (op->getNumOperands() != 2 || op->getNumResults() != 1)
+      return Decline(absl::StrCat("custom call ", target, " arity mismatch"));
+    auto a_ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(0).getType());
+    auto b_ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(1).getType());
+    auto y_ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(0).getType());
+    if (!a_ty || !a_ty.hasStaticShape() || a_ty.getRank() != 3 ||
+        !b_ty || !b_ty.hasStaticShape() || b_ty.getRank() != 3 ||
+        !y_ty || !y_ty.hasStaticShape() || y_ty.getRank() != 3)
+      return Decline(absl::StrCat("custom call ", target, " expects 3D tensors"));
+    auto is_fp = [](mlir::RankedTensorType ty) {
+      auto dt = MxDtypeOf(ty.getElementType());
+      return dt && (*dt == mx::bfloat16 || *dt == mx::float16 || *dt == mx::float32);
+    };
+    auto y_dt = MxDtypeOf(y_ty.getElementType());
+    if (!is_fp(a_ty) || !is_fp(b_ty) || !y_dt || *y_dt != mx::bfloat16)
+      return Decline(absl::StrCat("custom call ", target, " invalid dtype"));
+    const std::string cfg = BackendConfig(op);
+    int64_t trans_a = 0, trans_b = 0;
+    if (cfg == "0,0" || cfg.empty()) {
+      trans_a = 0; trans_b = 0;
+    } else if (cfg == "0,1") {
+      trans_a = 0; trans_b = 1;
+    } else if (cfg == "1,0") {
+      trans_a = 1; trans_b = 0;
+    } else if (cfg == "1,1") {
+      trans_a = 1; trans_b = 1;
+    } else {
+      size_t pos = 0;
+      bool ok = true;
+      while (pos < cfg.size()) {
+        while (pos < cfg.size() && (cfg[pos] == ',' || cfg[pos] == ';' || cfg[pos] == ' '))
+          ++pos;
+        if (pos >= cfg.size()) break;
+        size_t end = cfg.find_first_of(",; ", pos);
+        std::string tok = cfg.substr(pos, end == std::string::npos ? end : end - pos);
+        if (tok == "trans_a=0") trans_a = 0;
+        else if (tok == "trans_a=1") trans_a = 1;
+        else if (tok == "trans_b=0") trans_b = 0;
+        else if (tok == "trans_b=1") trans_b = 1;
+        else { ok = false; break; }
+        pos = (end == std::string::npos) ? cfg.size() : end + 1;
+      }
+      if (!ok)
+        return Decline(absl::StrCat("custom call ", target, " invalid backend_config"));
+    }
+    const int64_t B = a_ty.getDimSize(0);
+    const int64_t M = trans_a ? a_ty.getDimSize(2) : a_ty.getDimSize(1);
+    const int64_t Ka = trans_a ? a_ty.getDimSize(1) : a_ty.getDimSize(2);
+    const int64_t Kb = trans_b ? b_ty.getDimSize(2) : b_ty.getDimSize(1);
+    const int64_t N = trans_b ? b_ty.getDimSize(1) : b_ty.getDimSize(2);
+    if (b_ty.getDimSize(0) != B || Ka != Kb ||
+        y_ty.getDimSize(0) != B || y_ty.getDimSize(1) != M || y_ty.getDimSize(2) != N)
+      return Decline(absl::StrCat("custom call ", target, " shape mismatch"));
+    ASSIGN_OR_RETURN(int opcode, Opcode("metaljax.int8_nax_bmm"));
+    std::vector<int> ins, outs;
+    ins.reserve(2);
+    outs.reserve(1);
+    for (mlir::Value v : op->getOperands()) {
+      ASSIGN_OR_RETURN(int s, Slot(v));
+      ins.push_back(s);
+    }
+    RETURN_IF_ERROR(CheckValue(op->getResult(0)));
+    outs.push_back(Bind(op->getResult(0)));
+    Emit(opcode, std::move(ins), std::move(outs), {trans_a, trans_b}, std::nullopt,
          ResultBytes(op));
     return absl::OkStatus();
   }

@@ -327,9 +327,10 @@ bool Program::step_emit(const Entry& e,
     }
     case kPairTransitionFwd:
     case kPairTransitionResFwd: {
+      bool need_mask = at.empty() ? true : (at[0] != 0);
       auto out = PairTransitionForward(
           {in(0), in(1), in(2), in(3), in(4)},
-          e.op == kPairTransitionResFwd);
+          e.op == kPairTransitionResFwd, need_mask);
       for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
       break;
     }
@@ -342,6 +343,19 @@ bool Program::step_emit(const Entry& e,
       for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
       break;
     }
+    case kPairTransitionInt8Fwd: {
+      bool need_mask = at.empty() ? true : (at[0] != 0);
+      auto out = PairTransitionInt8Forward(
+          {in(0), in(1), in(2), in(3), in(4), in(5), in(6)}, need_mask);
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kPairTransitionInt8Bwd: {
+      auto out = PairTransitionInt8Backward(
+          {in(0), in(1), in(2), in(3), in(4), in(5)});
+      env[e.outs[0]] = out[0];
+      break;
+    }
     case kInt8NaxMatmulRaw:
     case kInt8NaxMatmulRawNt: {
       env[e.outs[0]] =
@@ -352,6 +366,24 @@ bool Program::step_emit(const Entry& e,
     case kInt8NaxLinearRelu: {
       env[e.outs[0]] =
           Int8NaxLinear(in(0), in(1), in(2), e.op == kInt8NaxLinearRelu);
+      break;
+    }
+    case kInt8NaxLinearPreQuant: {
+      bool apply_relu = !at.empty() && at[0] != 0;
+      env[e.outs[0]] =
+          Int8NaxLinearPreQuantNd(in(0), in(1), in(2), in(3), apply_relu);
+      break;
+    }
+    case kInt8NaxLinearI8In: {
+      bool apply_relu = !at.empty() && at[0] != 0;
+      env[e.outs[0]] =
+          Int8NaxGemmNd(in(0), in(1), in(2), in(3), in(4), apply_relu, true);
+      break;
+    }
+    case kInt8NaxBmm: {
+      bool trans_a = at.size() > 0 && at[0] != 0;
+      bool trans_b = at.size() > 1 && at[1] != 0;
+      env[e.outs[0]] = Int8NaxBmm(in(0), in(1), trans_a, trans_b);
       break;
     }
     case kThreefry2x32: {

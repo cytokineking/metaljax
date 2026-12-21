@@ -79,6 +79,42 @@ mlx::core::array Int8NaxLinear(
     const std::optional<mlx::core::array>& bias_bf16 = std::nullopt,
     bool apply_relu = false);
 
+// Rank-polymorphic pre-quantized linear for frozen weights:
+//   x: [..., K] (bf16/fp16/f32), w_i8: [N, K] int8, w_scale: [N] fp32,
+//   bias: optional [N] (bf16/fp16/f32). Returns [..., N] bfloat16.
+mlx::core::array Int8NaxLinearPreQuantNd(
+    const mlx::core::array& x,
+    const mlx::core::array& w_i8,
+    const mlx::core::array& w_scale,
+    const std::optional<mlx::core::array>& bias = std::nullopt,
+    bool apply_relu = false);
+
+// Rank-polymorphic INT8-input linear (zero activation quantization pass;
+// chains directly after fused LayerNorm+quant):
+//   x_i8: [..., K] int8, x_scale: [...] fp32, w_i8: [N, K] int8,
+//   w_scale: [N] fp32, bias: optional [N] (bf16/fp16/f32).
+//   Returns [..., N] bfloat16.
+mlx::core::array Int8NaxGemmNd(
+    const mlx::core::array& x_i8,
+    const mlx::core::array& x_scale,
+    const mlx::core::array& w_i8,
+    const mlx::core::array& w_scale,
+    const std::optional<mlx::core::array>& bias = std::nullopt,
+    bool apply_relu = false,
+    bool w_transposed = true);
+
+// Native batched W8A8 INT8 NAX GEMM (3D grid.z = B):
+//   a: [B, M, K] (or [B, K, M] if trans_a),
+//   b: [B, K, N] (or [B, N, K] if trans_b).
+// Quantizes A and B dynamically along the reduction axis (keeping scales
+// outside the reduction dimension) and runs a single 3D-grid MPP i8xi8->i32
+// GEMM with fused scale dequantization to [B, M, N] bfloat16.
+mlx::core::array Int8NaxBmm(
+    const mlx::core::array& a,
+    const mlx::core::array& b,
+    bool trans_a = false,
+    bool trans_b = false);
+
 // Raw Metal 4 MPP matmul2d<int8_t, int8_t -> int32_t> benchmark entrypoint
 // with zero dequantization or bias epilogue.
 // Inputs:
