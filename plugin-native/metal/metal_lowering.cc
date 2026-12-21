@@ -7358,6 +7358,317 @@ absl::Status Lowering::LowerCustomCall(mlir::Operation* op) {
          ResultBytes(op));
     return absl::OkStatus();
   }
+  if (target == "metaljax_fused_drop_res_add_fwd" ||
+      target == "metaljax_fused_drop_res_add_bwd" ||
+      target == "metaljax_fused_gate_drop_res_add_fwd" ||
+      target == "metaljax_fused_gate_drop_res_add_bwd" ||
+      target == "metaljax_fused_res_ln_fwd" ||
+      target == "metaljax_fused_res_ln_bwd" ||
+      target == "metaljax_haiku_ln_quant_i8_fwd") {
+    struct EvoPostAttrs {
+      float drop_rate = 0.0f;
+      int64_t bcast_mode = 0;
+      int64_t has_bias = 1;
+      int64_t has_gate_bias = 1;
+      float eps = 1e-5f;
+    } ea;
+    auto parse_u32 = [](absl::string_view val, uint32_t* out) -> bool {
+      std::string s(val);
+      if (s.empty()) return false;
+      char* end = nullptr;
+      unsigned long long v = std::strtoull(s.c_str(), &end, 0);
+      if (end == s.c_str() || *end != '\0' || v > 0xffffffffULL) return false;
+      *out = static_cast<uint32_t>(v);
+      return true;
+    };
+    auto parse_kv_str = [&](absl::string_view s) {
+      size_t p = 0;
+      auto skip_sep = [&]() {
+        while (p < s.size() &&
+               (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r' ||
+                s[p] == '{' || s[p] == '}' || s[p] == ',' || s[p] == '"')) {
+          ++p;
+        }
+      };
+      while (p < s.size()) {
+        skip_sep();
+        size_t ks = p;
+        while (p < s.size() && s[p] != ':' && s[p] != '=' && s[p] != '"' &&
+               s[p] != ' ' && s[p] != '\t' && s[p] != ',' && s[p] != '}') {
+          ++p;
+        }
+        absl::string_view key = s.substr(ks, p - ks);
+        while (p < s.size() &&
+               (s[p] == '"' || s[p] == ' ' || s[p] == '\t' || s[p] == ':' ||
+                s[p] == '=')) {
+          ++p;
+        }
+        size_t vs = p;
+        while (p < s.size() && s[p] != ',' && s[p] != '}' && s[p] != '"' &&
+               s[p] != ' ' && s[p] != '\t' && s[p] != '\n' && s[p] != '\r') {
+          ++p;
+        }
+        absl::string_view val = s.substr(vs, p - vs);
+        if (key.empty() || val.empty()) continue;
+        float fv = 0.0f;
+        int64_t iv = 0;
+        uint32_t uv = 0;
+        if (key == "drop_rate" && absl::SimpleAtof(val, &fv)) {
+          ea.drop_rate = fv;
+        } else if (key == "drop_rate_bits" && parse_u32(val, &uv)) {
+          std::memcpy(&ea.drop_rate, &uv, sizeof(float));
+        } else if (key == "bcast_mode" && absl::SimpleAtoi(val, &iv)) {
+          ea.bcast_mode = iv;
+        } else if (key == "has_bias") {
+          if (val == "true") ea.has_bias = 1;
+          else if (val == "false") ea.has_bias = 0;
+          else if (absl::SimpleAtoi(val, &iv)) ea.has_bias = iv ? 1 : 0;
+        } else if (key == "has_gate_bias") {
+          if (val == "true") ea.has_gate_bias = 1;
+          else if (val == "false") ea.has_gate_bias = 0;
+          else if (absl::SimpleAtoi(val, &iv)) ea.has_gate_bias = iv ? 1 : 0;
+        } else if (key == "eps" && absl::SimpleAtof(val, &fv)) {
+          ea.eps = fv;
+        } else if (key == "eps_bits" && parse_u32(val, &uv)) {
+          std::memcpy(&ea.eps, &uv, sizeof(float));
+        }
+      }
+    };
+    auto read_f32_attr = [](mlir::DictionaryAttr d, llvm::StringRef name,
+                            float* out) {
+      if (auto fa = d.getAs<mlir::FloatAttr>(name)) {
+        *out = static_cast<float>(fa.getValueAsDouble());
+      } else if (auto ia = d.getAs<mlir::IntegerAttr>(name)) {
+        *out = static_cast<float>(ia.getValue().getSExtValue());
+      }
+    };
+    auto read_bits_attr = [](mlir::DictionaryAttr d, llvm::StringRef name,
+                             float* out) {
+      if (auto ia = d.getAs<mlir::IntegerAttr>(name)) {
+        uint32_t bits = static_cast<uint32_t>(ia.getValue().getZExtValue());
+        std::memcpy(out, &bits, sizeof(float));
+      }
+    };
+    auto read_i64_attr = [](mlir::DictionaryAttr d, llvm::StringRef name,
+                            int64_t* out) {
+      if (auto ba = d.getAs<mlir::BoolAttr>(name)) {
+        *out = ba.getValue() ? 1 : 0;
+      } else if (auto ia = d.getAs<mlir::IntegerAttr>(name)) {
+        *out = static_cast<int64_t>(ia.getValue().getSExtValue());
+      }
+    };
+    if (auto dict = op->getAttrOfType<mlir::DictionaryAttr>("mhlo.backend_config")) {
+      if (auto inner = dict.getAs<mlir::DictionaryAttr>("backend_config")) {
+        dict = inner;
+      }
+      read_f32_attr(dict, "drop_rate", &ea.drop_rate);
+      read_bits_attr(dict, "drop_rate_bits", &ea.drop_rate);
+      read_i64_attr(dict, "bcast_mode", &ea.bcast_mode);
+      read_i64_attr(dict, "has_bias", &ea.has_bias);
+      read_i64_attr(dict, "has_gate_bias", &ea.has_gate_bias);
+      read_f32_attr(dict, "eps", &ea.eps);
+      read_bits_attr(dict, "eps_bits", &ea.eps);
+      if (auto sa = dict.getAs<mlir::StringAttr>("backend_config")) {
+        parse_kv_str(View(sa.getValue()));
+      }
+    } else if (auto sa = op->getAttrOfType<mlir::StringAttr>("mhlo.backend_config")) {
+      parse_kv_str(View(sa.getValue()));
+    }
+    const std::string bcfg = BackendConfig(op);
+    if (!bcfg.empty()) parse_kv_str(bcfg);
+
+    auto fbits = [](float f) -> int64_t {
+      uint32_t b = 0;
+      std::memcpy(&b, &f, sizeof(float));
+      return static_cast<int64_t>(b);
+    };
+    auto is_bf16_or_f32 = [](mlir::RankedTensorType ty) -> bool {
+      auto dt = ty ? MxDtypeOf(ty.getElementType()) : std::nullopt;
+      return dt && (*dt == mx::bfloat16 || *dt == mx::float32);
+    };
+    auto check_act = [&](mlir::Value v, const char* label)
+        -> absl::StatusOr<mlir::RankedTensorType> {
+      auto ty = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
+      if (!ty || !ty.hasStaticShape() || ty.getRank() < 1 || !is_bf16_or_f32(ty))
+        return Decline(absl::StrCat("custom call ", target, " invalid ", label));
+      return ty;
+    };
+    auto check_same_act = [&](mlir::Value v, mlir::RankedTensorType ref,
+                              const char* label) -> absl::Status {
+      ASSIGN_OR_RETURN(auto ty, check_act(v, label));
+      if (ty.getShape() != ref.getShape() ||
+          ty.getElementType() != ref.getElementType())
+        return Decline(absl::StrCat("custom call ", target, " ", label,
+                                    " shape/dtype mismatch"));
+      return absl::OkStatus();
+    };
+    auto check_param = [&](mlir::Value v, int64_t C, bool required,
+                           const char* label) -> absl::Status {
+      auto ty = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
+      if (!ty || !ty.hasStaticShape())
+        return Decline(absl::StrCat("custom call ", target, " invalid ", label));
+      if (required && (!is_bf16_or_f32(ty) || ty.getNumElements() != C))
+        return Decline(absl::StrCat("custom call ", target, " ", label,
+                                    " must be bf16/f32 with C elements"));
+      return absl::OkStatus();
+    };
+    auto check_key = [&](mlir::Value v, int64_t B) -> absl::Status {
+      auto ty = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
+      auto dt = ty ? MxDtypeOf(ty.getElementType()) : std::nullopt;
+      if (!ty || !ty.hasStaticShape() || !dt || *dt != mx::uint32 ||
+          (ty.getNumElements() != 2 && ty.getNumElements() != B * 2))
+        return Decline(absl::StrCat("custom call ", target,
+                                    " rng_key must be uint32[2] or uint32[B,2]"));
+      return absl::OkStatus();
+    };
+    auto leading_b = [](mlir::RankedTensorType ty) -> int64_t {
+      int64_t B = 1;
+      for (int64_t k = 0; k + 3 < ty.getRank(); ++k) B *= ty.getDimSize(k);
+      return B;
+    };
+
+    std::vector<int64_t> attrs;
+    const char* opname = nullptr;
+    if (target == "metaljax_fused_drop_res_add_fwd") {
+      if (op->getNumOperands() != 4 || op->getNumResults() != 1)
+        return Decline(absl::StrCat("custom call ", target, " arity mismatch"));
+      if (ea.drop_rate != ea.drop_rate || ea.bcast_mode < 0 || ea.bcast_mode > 2)
+        return Decline(absl::StrCat("custom call ", target, " invalid attrs"));
+      ASSIGN_OR_RETURN(auto ref, check_act(op->getOperand(0), "residual"));
+      if (ea.bcast_mode != 0 && ref.getRank() < 3)
+        return Decline(absl::StrCat("custom call ", target, " bcast_mode 1/2 needs rank >= 3"));
+      const int64_t C = ref.getDimSize(ref.getRank() - 1);
+      RETURN_IF_ERROR(check_same_act(op->getOperand(1), ref, "x"));
+      RETURN_IF_ERROR(check_param(op->getOperand(2), C, ea.has_bias != 0, "bias"));
+      RETURN_IF_ERROR(check_key(op->getOperand(3), leading_b(ref)));
+      RETURN_IF_ERROR(check_same_act(op->getResult(0), ref, "y"));
+      attrs = {fbits(ea.drop_rate), ea.bcast_mode, ea.has_bias ? 1 : 0};
+      opname = "metaljax.fused_drop_res_add_fwd";
+    } else if (target == "metaljax_fused_drop_res_add_bwd") {
+      if (op->getNumOperands() != 2 || op->getNumResults() != 1)
+        return Decline(absl::StrCat("custom call ", target, " arity mismatch"));
+      if (ea.drop_rate != ea.drop_rate || ea.bcast_mode < 0 || ea.bcast_mode > 2)
+        return Decline(absl::StrCat("custom call ", target, " invalid attrs"));
+      ASSIGN_OR_RETURN(auto ref, check_act(op->getOperand(0), "dy"));
+      if (ea.bcast_mode != 0 && ref.getRank() < 3)
+        return Decline(absl::StrCat("custom call ", target, " bcast_mode 1/2 needs rank >= 3"));
+      RETURN_IF_ERROR(check_key(op->getOperand(1), leading_b(ref)));
+      RETURN_IF_ERROR(check_same_act(op->getResult(0), ref, "dx"));
+      attrs = {fbits(ea.drop_rate), ea.bcast_mode, ea.has_bias ? 1 : 0};
+      opname = "metaljax.fused_drop_res_add_bwd";
+    } else if (target == "metaljax_fused_gate_drop_res_add_fwd") {
+      if (op->getNumOperands() != 6 || op->getNumResults() != 1)
+        return Decline(absl::StrCat("custom call ", target, " arity mismatch"));
+      if (ea.drop_rate != ea.drop_rate || ea.bcast_mode < 0 || ea.bcast_mode > 2)
+        return Decline(absl::StrCat("custom call ", target, " invalid attrs"));
+      ASSIGN_OR_RETURN(auto ref, check_act(op->getOperand(0), "residual"));
+      if (ea.bcast_mode != 0 && ref.getRank() < 3)
+        return Decline(absl::StrCat("custom call ", target, " bcast_mode 1/2 needs rank >= 3"));
+      const int64_t C = ref.getDimSize(ref.getRank() - 1);
+      RETURN_IF_ERROR(check_same_act(op->getOperand(1), ref, "x"));
+      RETURN_IF_ERROR(check_param(op->getOperand(2), C, ea.has_bias != 0, "bias"));
+      RETURN_IF_ERROR(check_same_act(op->getOperand(3), ref, "gate"));
+      RETURN_IF_ERROR(check_param(op->getOperand(4), C, ea.has_gate_bias != 0, "gate_bias"));
+      RETURN_IF_ERROR(check_key(op->getOperand(5), leading_b(ref)));
+      RETURN_IF_ERROR(check_same_act(op->getResult(0), ref, "y"));
+      attrs = {fbits(ea.drop_rate), ea.bcast_mode, ea.has_bias ? 1 : 0,
+               ea.has_gate_bias ? 1 : 0};
+      opname = "metaljax.fused_gate_drop_res_add_fwd";
+    } else if (target == "metaljax_fused_gate_drop_res_add_bwd") {
+      if (op->getNumOperands() != 6 || op->getNumResults() != 2)
+        return Decline(absl::StrCat("custom call ", target, " arity mismatch"));
+      if (ea.drop_rate != ea.drop_rate || ea.bcast_mode < 0 || ea.bcast_mode > 2)
+        return Decline(absl::StrCat("custom call ", target, " invalid attrs"));
+      ASSIGN_OR_RETURN(auto ref, check_act(op->getOperand(0), "dy"));
+      if (ea.bcast_mode != 0 && ref.getRank() < 3)
+        return Decline(absl::StrCat("custom call ", target, " bcast_mode 1/2 needs rank >= 3"));
+      const int64_t C = ref.getDimSize(ref.getRank() - 1);
+      RETURN_IF_ERROR(check_same_act(op->getOperand(1), ref, "x"));
+      RETURN_IF_ERROR(check_param(op->getOperand(2), C, ea.has_bias != 0, "bias"));
+      RETURN_IF_ERROR(check_same_act(op->getOperand(3), ref, "gate"));
+      RETURN_IF_ERROR(check_param(op->getOperand(4), C, ea.has_gate_bias != 0, "gate_bias"));
+      RETURN_IF_ERROR(check_key(op->getOperand(5), leading_b(ref)));
+      RETURN_IF_ERROR(check_same_act(op->getResult(0), ref, "dx"));
+      RETURN_IF_ERROR(check_same_act(op->getResult(1), ref, "dgate"));
+      attrs = {fbits(ea.drop_rate), ea.bcast_mode, ea.has_bias ? 1 : 0,
+               ea.has_gate_bias ? 1 : 0};
+      opname = "metaljax.fused_gate_drop_res_add_bwd";
+    } else if (target == "metaljax_fused_res_ln_fwd") {
+      if (op->getNumOperands() != 4 || op->getNumResults() != 2)
+        return Decline(absl::StrCat("custom call ", target, " arity mismatch"));
+      if (ea.eps != ea.eps || ea.eps < 0.0f ||
+          ea.eps == std::numeric_limits<float>::infinity())
+        return Decline(absl::StrCat("custom call ", target, " invalid eps"));
+      ASSIGN_OR_RETURN(auto ref, check_act(op->getOperand(0), "residual"));
+      const int64_t C = ref.getDimSize(ref.getRank() - 1);
+      RETURN_IF_ERROR(check_same_act(op->getOperand(1), ref, "delta"));
+      RETURN_IF_ERROR(check_param(op->getOperand(2), C, true, "gamma"));
+      RETURN_IF_ERROR(check_param(op->getOperand(3), C, true, "beta"));
+      RETURN_IF_ERROR(check_same_act(op->getResult(0), ref, "res_out"));
+      RETURN_IF_ERROR(check_same_act(op->getResult(1), ref, "ln_out"));
+      attrs = {fbits(ea.eps)};
+      opname = "metaljax.fused_res_ln_fwd";
+    } else if (target == "metaljax_fused_res_ln_bwd") {
+      if (op->getNumOperands() != 4 || op->getNumResults() != 1)
+        return Decline(absl::StrCat("custom call ", target, " arity mismatch"));
+      if (ea.eps != ea.eps || ea.eps < 0.0f ||
+          ea.eps == std::numeric_limits<float>::infinity())
+        return Decline(absl::StrCat("custom call ", target, " invalid eps"));
+      ASSIGN_OR_RETURN(auto ref, check_act(op->getOperand(0), "d_res_out"));
+      const int64_t C = ref.getDimSize(ref.getRank() - 1);
+      RETURN_IF_ERROR(check_same_act(op->getOperand(1), ref, "d_ln_out"));
+      RETURN_IF_ERROR(check_same_act(op->getOperand(2), ref, "res_out"));
+      RETURN_IF_ERROR(check_param(op->getOperand(3), C, true, "gamma"));
+      RETURN_IF_ERROR(check_same_act(op->getResult(0), ref, "d_in"));
+      attrs = {fbits(ea.eps)};
+      opname = "metaljax.fused_res_ln_bwd";
+    } else {
+      // metaljax_haiku_ln_quant_i8_fwd
+      if (op->getNumOperands() != 3 || op->getNumResults() != 3)
+        return Decline(absl::StrCat("custom call ", target, " arity mismatch"));
+      if (ea.eps != ea.eps || ea.eps < 0.0f ||
+          ea.eps == std::numeric_limits<float>::infinity())
+        return Decline(absl::StrCat("custom call ", target, " invalid eps"));
+      ASSIGN_OR_RETURN(auto ref, check_act(op->getOperand(0), "x"));
+      const int64_t C = ref.getDimSize(ref.getRank() - 1);
+      RETURN_IF_ERROR(check_param(op->getOperand(1), C, true, "gamma"));
+      RETURN_IF_ERROR(check_param(op->getOperand(2), C, true, "beta"));
+      auto q_ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(0).getType());
+      auto sc_ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(1).getType());
+      auto fl_ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(2).getType());
+      auto q_dt = q_ty ? MxDtypeOf(q_ty.getElementType()) : std::nullopt;
+      auto sc_dt = sc_ty ? MxDtypeOf(sc_ty.getElementType()) : std::nullopt;
+      auto fl_dt = fl_ty ? MxDtypeOf(fl_ty.getElementType()) : std::nullopt;
+      std::vector<int64_t> scale_shape(ref.getShape().begin(),
+                                       ref.getShape().end() - 1);
+      if (!q_ty || !q_ty.hasStaticShape() || !q_dt || *q_dt != mx::int8 ||
+          q_ty.getShape() != ref.getShape())
+        return Decline(absl::StrCat("custom call ", target, " invalid x_i8 output"));
+      if (!sc_ty || !sc_ty.hasStaticShape() || !sc_dt || *sc_dt != mx::float32 ||
+          sc_ty.getShape() != llvm::ArrayRef<int64_t>(scale_shape))
+        return Decline(absl::StrCat("custom call ", target, " invalid row_scale output"));
+      if (!fl_ty || !fl_ty.hasStaticShape() || !fl_dt || *fl_dt != mx::uint32 ||
+          fl_ty.getRank() != 1 || fl_ty.getDimSize(0) != 1)
+        return Decline(absl::StrCat("custom call ", target, " invalid invalid_flag output"));
+      attrs = {fbits(ea.eps)};
+      opname = "metaljax.haiku_ln_quant_i8_fwd";
+    }
+    ASSIGN_OR_RETURN(int opcode, Opcode(opname));
+    std::vector<int> ins, outs;
+    ins.reserve(op->getNumOperands());
+    outs.reserve(op->getNumResults());
+    for (mlir::Value v : op->getOperands()) {
+      ASSIGN_OR_RETURN(int s, Slot(v));
+      ins.push_back(s);
+    }
+    for (mlir::Value r : op->getResults()) {
+      RETURN_IF_ERROR(CheckValue(r));
+      outs.push_back(Bind(r));
+    }
+    Emit(opcode, std::move(ins), std::move(outs), std::move(attrs),
+         std::nullopt, ResultBytes(op));
+    return absl::OkStatus();
+  }
 
   auto it = HostTargets().find(target);
   if (it == HostTargets().end())
