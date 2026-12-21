@@ -16,6 +16,8 @@
 #include "evo_attention.h"
 #include "flash_tri_attn.h"
 #include "haiku_ln.h"
+#include "int8_nax_gemm.h"
+#include "pair_transition.h"
 #include "threefry.h"
 #include "tri_mul.h"
 
@@ -69,6 +71,13 @@ mx::array split_experts(const mx::array& a, int64_t E) {
   return mx::reshape(a, mx::Shape{static_cast<mx::ShapeElem>(E),
                                   a.shape()[0] / static_cast<int>(E),
                                   a.shape()[1]});
+}
+
+mx::array normalize_batched_bias(const mx::array& bias) {
+  if (bias.ndim() == 3) {
+    return mx::reshape(bias, {1, bias.shape(0), bias.shape(1), bias.shape(2)});
+  }
+  return bias;
 }
 
 }  // namespace
@@ -237,6 +246,109 @@ bool Program::step_emit(const Entry& e,
           {in(0), in(1), in(2), in(3), in(4), in(5)},
           e.op == kTriMulPg4InBwd);
       env[e.outs[0]] = out[0];
+      break;
+    }
+    case kFlashTriAttnBatchedFwd: {
+      auto out = FlashTriAttnBatchedForward(
+          {in(0), in(1), in(2), in(3), normalize_batched_bias(in(4))});
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kFlashTriAttnBatchedBwd: {
+      auto out = FlashTriAttnBatchedBackward(
+          {in(0), in(1), in(2), in(3), in(4), in(5), in(6),
+           normalize_batched_bias(in(7))});
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kFlashTriAttnQkvgBatchedFwd: {
+      auto out = FlashTriAttnQkvgBatchedForward(
+          {in(0), in(1), in(2), normalize_batched_bias(in(3))});
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kFlashTriAttnQkvgBatchedBwd: {
+      auto out = FlashTriAttnQkvgBatchedBackward(
+          {in(0), in(1), in(2), in(3), in(4), in(5),
+           normalize_batched_bias(in(6))});
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kTriMulPg4BatchedOutFwd:
+    case kTriMulPg4BatchedInFwd: {
+      auto out = TriMulPg4BatchedForward(
+          {in(0), in(1), in(2)}, e.op == kTriMulPg4BatchedInFwd);
+      const bool at_4d = !at.empty() && at[0] != 0;
+      if (at_4d) {
+        const int T = out[0].shape(0);
+        const int N = out[0].shape(1);
+        const int C = out[0].shape(3);
+        out[1] = mx::reshape(out[1], {T, C, N, N});
+        out[2] = mx::reshape(out[2], {T, C, N, N});
+      }
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kTriMulPg4BatchedOutBwd:
+    case kTriMulPg4BatchedInBwd: {
+      auto out = TriMulPg4BatchedBackward(
+          {in(0), in(1), in(2), in(3), in(4), in(5)},
+          e.op == kTriMulPg4BatchedInBwd);
+      env[e.outs[0]] = out[0];
+      break;
+    }
+    case kTriMulPg4LnOutFwd:
+    case kTriMulPg4LnInFwd: {
+      auto out = TriMulPg4LnForward(
+          {in(0), in(1), in(2), in(3), in(4), in(5)},
+          e.op == kTriMulPg4LnInFwd);
+      const bool at_4d = !at.empty() && at[0] != 0;
+      if (at_4d && out[0].ndim() == 4) {
+        const int T = out[0].shape(0);
+        const int N = out[0].shape(1);
+        const int C = out[0].shape(3);
+        out[1] = mx::reshape(out[1], {T, C, N, N});
+        out[2] = mx::reshape(out[2], {T, C, N, N});
+        out[3] = mx::reshape(out[3], {T, C, N, N});
+      }
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kTriMulPg4LnOutBwd:
+    case kTriMulPg4LnInBwd: {
+      auto out = TriMulPg4LnBackward(
+          {in(0), in(1), in(2), in(3), in(4), in(5), in(6), in(7), in(8)},
+          e.op == kTriMulPg4LnInBwd);
+      env[e.outs[0]] = out[0];
+      break;
+    }
+    case kPairTransitionFwd:
+    case kPairTransitionResFwd: {
+      auto out = PairTransitionForward(
+          {in(0), in(1), in(2), in(3), in(4)},
+          e.op == kPairTransitionResFwd);
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kPairTransitionBwd:
+    case kPairTransitionResBwd: {
+      bool need_weight_grads = at.empty() ? true : (at[0] != 0);
+      auto out = PairTransitionBackward(
+          {in(0), in(1), in(2), in(3), in(4), in(5), in(6)},
+          need_weight_grads, e.op == kPairTransitionResBwd);
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kInt8NaxMatmulRaw:
+    case kInt8NaxMatmulRawNt: {
+      env[e.outs[0]] =
+          Int8NaxMatmulRaw(in(0), in(1), e.op == kInt8NaxMatmulRawNt);
+      break;
+    }
+    case kInt8NaxLinear:
+    case kInt8NaxLinearRelu: {
+      env[e.outs[0]] =
+          Int8NaxLinear(in(0), in(1), in(2), e.op == kInt8NaxLinearRelu);
       break;
     }
     case kThreefry2x32: {

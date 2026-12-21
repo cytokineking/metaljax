@@ -495,13 +495,25 @@ __attribute__((visibility("default"))) size_t metaljax_get_peak_memory() {
 //   bit 6 (0x40): fbc6 deterministic O(N^2) FP32 dBslab Flash backward
 //                 (disabled only when METALJAX_FLASH_DB_MODE=cubic or
 //                  METALJAX_FLASH_DB_O_N2=0 with DB_MODE unset)
+//   bit 7 (0x80): fbc7 native T-batched FFI lowering (rank-polymorphic Flash &
+//                 TriMul PG4, explicit *_batched_* Flash aliases, arbitrary-rank HaikuLN)
+//   bit 8 (0x100): fbc7 super-kernels (fused TriMul-PG4-LN, NAX PairTransition,
+//                  direct-pack4 QKVG Flash backward)
 constexpr uint32_t kCapFbc6On2Dbias = 0x40u;
+constexpr uint32_t kCapFbc7NativeBatchedFfi = 0x80u;
+constexpr uint32_t kCapFbc7SuperKernels = 0x100u;
 
 __attribute__((visibility("default"))) uint32_t metaljax_fbc_kernels_abi() {
   uint32_t caps = 0x1u | 0x4u;
   if (metaljax::Metal4NaxAvailable()) caps |= (0x2u | 0x8u | 0x10u);
   if (metaljax::SimdgroupFlashAvailable()) caps |= (0x10u | 0x20u);
   if ((caps & 0x10u) && metaljax::FlashDbSlabEnabled()) caps |= kCapFbc6On2Dbias;
+  if ((caps & 0x1u) && (caps & 0x4u) && (caps & 0x10u)) {
+    caps |= kCapFbc7NativeBatchedFfi;
+  }
+  if ((caps & 0x4u) && (caps & 0x10u) && metaljax::FlashDirectPack4Enabled()) {
+    caps |= kCapFbc7SuperKernels;
+  }
   return caps;
 }
 }

@@ -35,6 +35,7 @@ cc_library(
         "host.cc",
         "host_callback.cc",
         "host_lapack.cc",
+        "int8_nax_gemm.cc",
         "memory.cc",
         "mla.cc",
         "msl.cc",
@@ -58,6 +59,7 @@ cc_library(
         "haiku_ln.h",
         "host_callback.h",
         "host_lapack.h",
+        "int8_nax_gemm.h",
         "mla.h",
         "msl.h",
         "pair_transition.h",
@@ -90,20 +92,4 @@ cc_library(
     # opcode-by-name lookups need the registry even before anything calls it.
     alwayslink = 1,
     deps = ["@mlx"],
-)
-
-cc_library(
-    name = "int8_nax_gemm",
-    srcs = ["int8_nax_gemm.cc"],
-    hdrs = ["int8_nax_gemm.h"],
-    copts = [
-        "-Wno-deprecated-copy",
-        "-Wno-c++20-extensions",
-    ],
-    includes = ["."],
-    alwayslink = 1,
-    deps = [
-        ":runtime",
-        "@mlx",
-    ],
 )
