@@ -85,18 +85,6 @@ std::vector<mlx::core::array> FusedResLnBackward(
     const std::vector<mlx::core::array>& xs,
     float eps = 1e-5f);
 
-// Fused Haiku two-pass FP32 LayerNorm + symmetric per-row INT8 quantization:
-//   y = haiku_ln(x, gamma, beta, eps)
-//   amax = max(|y_i|), row_bad = any(!isfinite(y_i)) || !isfinite(mean) || !isfinite(rstd)
-//   scale = row_bad ? NAN : ((amax > 0) ? (amax / 127.0f) : 1.0f)
-//   x_i8 = row_bad ? 0 : int8(rint(clamp(y_i / scale, -127.0f, 127.0f)))
-//   invalid_flag = uint32[1](any(isnan(row_scale)))
-// xs = {x [..., C], gamma [C], beta [C], optional eps [1] f32}
-// Returns: {x_i8 [..., C] int8, row_scale [...] fp32, invalid_flag [1] uint32}
-std::vector<mlx::core::array> HaikuLnQuantI8Forward(
-    const std::vector<mlx::core::array>& xs,
-    float eps = 1e-5f);
-
 // Fused dropout + optional bias + residual add + Haiku two-pass FP32 LayerNorm (fbc7.2.2):
 //   res_out = round_to_act_dtype(residual + apply_drop(x + (has_bias ? bias : 0)))
 //   ln_out  = haiku_ln(float(res_out), gamma, beta, eps)

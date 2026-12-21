@@ -19,7 +19,6 @@
 #include "evo_post_op.h"
 #include "flash_tri_attn.h"
 #include "haiku_ln.h"
-#include "int8_nax_gemm.h"
 #include "pair_transition.h"
 #include "threefry.h"
 #include "tri_mul.h"
@@ -343,57 +342,6 @@ bool Program::step_emit(const Entry& e,
       for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
       break;
     }
-    case kPairTransitionInt8Fwd: {
-      bool need_mask = at.empty() ? true : (at[0] != 0);
-      auto out = PairTransitionInt8Forward(
-          {in(0), in(1), in(2), in(3), in(4), in(5), in(6)}, need_mask);
-      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
-      break;
-    }
-    case kPairTransitionInt8Bwd: {
-      auto out = PairTransitionInt8Backward(
-          {in(0), in(1), in(2), in(3), in(4), in(5)});
-      env[e.outs[0]] = out[0];
-      break;
-    }
-    case kInt8NaxMatmulRaw:
-    case kInt8NaxMatmulRawNt: {
-      env[e.outs[0]] =
-          Int8NaxMatmulRaw(in(0), in(1), e.op == kInt8NaxMatmulRawNt);
-      break;
-    }
-    case kInt8NaxLinear:
-    case kInt8NaxLinearRelu: {
-      env[e.outs[0]] =
-          Int8NaxLinear(in(0), in(1), in(2), e.op == kInt8NaxLinearRelu);
-      break;
-    }
-    case kInt8NaxLinearPreQuant: {
-      bool apply_relu = !at.empty() && at[0] != 0;
-      bool has_bias = at.size() < 2 ? (e.ins.size() >= 4) : (at[1] != 0);
-      std::optional<mx::array> bias =
-          (has_bias && e.ins.size() >= 4) ? std::optional<mx::array>(in(3))
-                                          : std::nullopt;
-      env[e.outs[0]] =
-          Int8NaxLinearPreQuantNd(in(0), in(1), in(2), bias, apply_relu);
-      break;
-    }
-    case kInt8NaxLinearI8In: {
-      bool apply_relu = !at.empty() && at[0] != 0;
-      bool has_bias = at.size() < 2 ? (e.ins.size() >= 5) : (at[1] != 0);
-      std::optional<mx::array> bias =
-          (has_bias && e.ins.size() >= 5) ? std::optional<mx::array>(in(4))
-                                          : std::nullopt;
-      env[e.outs[0]] =
-          Int8NaxGemmNd(in(0), in(1), in(2), in(3), bias, apply_relu, true);
-      break;
-    }
-    case kInt8NaxBmm: {
-      bool trans_a = at.size() > 0 && at[0] != 0;
-      bool trans_b = at.size() > 1 && at[1] != 0;
-      env[e.outs[0]] = Int8NaxBmm(in(0), in(1), trans_a, trans_b);
-      break;
-    }
     case kThreefry2x32: {
       auto out = Threefry2x32({in(0), in(1), in(2), in(3)});
       env[e.outs[0]] = out[0];
@@ -483,20 +431,6 @@ bool Program::step_emit(const Entry& e,
       if (e.ins.size() >= 5) xs.push_back(in(4));
       auto out = FusedResLnBackward(xs, eps);
       env[e.outs[0]] = out[0];
-      break;
-    }
-    case kHaikuLnQuantI8Fwd: {
-      float eps = 1e-5f;
-      if (at.size() >= 1) {
-        uint32_t bits = static_cast<uint32_t>(at[0]);
-        std::memcpy(&eps, &bits, sizeof(float));
-      }
-      std::vector<mx::array> xs = {in(0), in(1), in(2)};
-      if (e.ins.size() >= 4) xs.push_back(in(3));
-      auto out = HaikuLnQuantI8Forward(xs, eps);
-      env[e.outs[0]] = out[0];
-      env[e.outs[1]] = out[1];
-      env[e.outs[2]] = out[2];
       break;
     }
     case kFusedDropResAddLnFwd: {

@@ -43,28 +43,6 @@ std::vector<mlx::core::array> PairTransitionBackward(
     bool need_weight_grads = false,
     bool add_residual = false);
 
-// True SRAM/tile-fused W8A8 INT8 NAX PairTransition Forward:
-//   Quantizes X[64, C] on-chip in threadgroup SRAM, computes fc1 in INT8 NAX,
-//   dequantizes + bias + ReLU (+ optional 1-bit mask), group-64 per-row
-//   quantizes h[64, 64] in SRAM, computes fc2 in INT8 NAX, accumulates FP32.
-//
-// xs = {x [..., C] bf16, w1_i8 [H, C] int8, s1 [H] fp32, b1 [H] bf16,
-//       w2_i8 [C, H] int8, s2 [C] fp32, b2 [C] bf16}
-// Returns: {y [..., C] bf16, mask_bits [..., (H+31)/32] uint32}
-std::vector<mlx::core::array> PairTransitionInt8Forward(
-    const std::vector<mlx::core::array>& xs,
-    bool need_mask = true);
-
-// True SRAM/tile-fused W8A8 INT8 NAX PairTransition Backward (frozen weights):
-//   Quantizes dY[64, C] on-chip in SRAM, computes dh = (dY @ W2t^T) * mask,
-//   group-64 per-row quantizes dh[64, 64] in SRAM, accumulates dX = dh @ W1t^T.
-//
-// xs = {dy [..., C] bf16, mask_bits [..., (H+31)/32] uint32,
-//       w2t_i8 [H, C] int8, s2t [H] fp32, w1t_i8 [C, H] int8, s1t [C] fp32}
-// Returns: {dx [..., C] bf16}
-std::vector<mlx::core::array> PairTransitionInt8Backward(
-    const std::vector<mlx::core::array>& xs);
-
 }  // namespace metaljax
 
 #endif  // METALJAX_PAIR_TRANSITION_H_
