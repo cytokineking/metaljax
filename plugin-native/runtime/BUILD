@@ -89,3 +89,19 @@ cc_library(
     alwayslink = 1,
     deps = ["@mlx"],
 )
+
+cc_library(
+    name = "int8_nax_gemm",
+    srcs = ["int8_nax_gemm.cc"],
+    hdrs = ["int8_nax_gemm.h"],
+    copts = [
+        "-Wno-deprecated-copy",
+        "-Wno-c++20-extensions",
+    ],
+    includes = ["."],
+    alwayslink = 1,
+    deps = [
+        ":runtime",
+        "@mlx",
+    ],
+)
