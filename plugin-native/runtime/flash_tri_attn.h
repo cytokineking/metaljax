@@ -21,6 +21,11 @@ bool SimdgroupFlashAvailable();
 // METALJAX_FLASH_DB_O_N2=0 with DB_MODE unset).
 bool FlashDbSlabEnabled();
 
+// Returns true when fused direct-pack4 QKVG backward (single combined dq+dkv
+// launch writing dQKVG[0/3] and dQKVG[1/2] directly, eliminating GetPack4Kernel)
+// is enabled (default ON; override via METALJAX_FLASH_DIRECT_PACK4=0|1).
+bool FlashDirectPack4Enabled();
+
 // Flash Triangle Attention (D == 16 or 32, BF16/FP16 Q/K/V/mask/bias; outputs
 // match declared input dtypes).
 // Dispatches to Metal 4 NAX on M5+ or portable simdgroup_matrix on M1-M4
@@ -46,6 +51,33 @@ std::vector<mlx::core::array> FlashTriAttnQkvgForward(
 // Inputs (bwd): QKVG, gb, Y_gated, L[B,H,N,2], G_out, mask, bias
 // Outputs (bwd): dQKVG[B,N,4,H,D] (bf16), dBias[H,N,N] (bf16)
 std::vector<mlx::core::array> FlashTriAttnQkvgBackward(
+    const std::vector<mlx::core::array>& xs);
+
+// Outer-batched (T >= 1 independent trajectories) Flash Triangle Attention.
+// Each trajectory t has its own mask[t] and bias[t] (broadcastable from 1) and
+// strictly accumulates its own dBslab[t, S, H, N, N] -> dBias[t, H, N, N] with
+// zero cross-trajectory mixing. When T == 1, delegates to the unbatched entrypoints.
+//
+// Inputs (fwd): Q[T,B,N,H,D], K[T,B,N,H,D], V[T,B,N,H,D],
+//               mask[Tm,Bm,1,1,N] (or [Bm,1,1,N]), bias[Tb,H,N,N] (Tb in {1,T})
+// Outputs (fwd): Y[T,B,N,H,D], L[T,B,H,N,2] (f32: {row_m, inv_row_sum})
+std::vector<mlx::core::array> FlashTriAttnBatchedForward(
+    const std::vector<mlx::core::array>& xs);
+
+// Inputs (bwd): Q, K, V, Y, L[T,B,H,N,2], G, mask, bias
+// Outputs (bwd): dQ[T,B,N,H,D], dK[T,B,N,H,D], dV[T,B,N,H,D], dBias[T,H,N,N]
+std::vector<mlx::core::array> FlashTriAttnBatchedBackward(
+    const std::vector<mlx::core::array>& xs);
+
+// Inputs (fwd): QKVG[T,B,N,4,H,D], gb[Tg,H,D] (or [H,D]),
+//               mask[Tm,Bm,1,1,N] (or [Bm,1,1,N]), bias[Tb,H,N,N] (Tb in {1,T})
+// Outputs (fwd): Y_gated[T,B,N,H,D], L[T,B,H,N,2] (f32: {row_m, inv_row_sum})
+std::vector<mlx::core::array> FlashTriAttnQkvgBatchedForward(
+    const std::vector<mlx::core::array>& xs);
+
+// Inputs (bwd): QKVG, gb, Y_gated, L[T,B,H,N,2], G_out, mask, bias
+// Outputs (bwd): dQKVG[T,B,N,4,H,D], dBias[T,H,N,N]
+std::vector<mlx::core::array> FlashTriAttnQkvgBatchedBackward(
     const std::vector<mlx::core::array>& xs);
 
 }  // namespace metaljax
