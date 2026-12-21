@@ -8,8 +8,13 @@
 //   (METALJAX_FLASH_DB_MODE=auto|slab|cubic, METALJAX_FLASH_DB_SLABS=auto|1..64).
 // - Tunable M5 NAX tile variants (METALJAX_FLASH_TILE_VARIANT=auto|base|v3|v3_all|dq8|v3_dq8|dq4_dbuf;
 //   auto defaults to v3 for N > 128).
+// - Direct-pack4 fused QKVG backward (METALJAX_FLASH_DIRECT_PACK4=1 default):
+//   single combined dq+dkv launch writing dQKVG slots {0,3} and {1,2} directly,
+//   eliminating GetPack4Kernel() and separate dQ/dK/dV buffers.
+// - Outer-batched T >= 1 entrypoints (FlashTriAttn*Batched*) with independent
+//   mask[t], bias[t], gb[t], and dBslab[t,S,H,N,N] -> dBias[t,H,N,N] per trajectory.
 // - Supports D in {16, 32}, separate Q/K/V and fused QKVG + Sigmoid-Gate,
-//   exact separate {row_m (natural units), inv_row_sum} normalizer L[B,H,N,2].
+//   exact separate {row_m (natural units), inv_row_sum} normalizer L[...,H,N,2].
 #include "flash_tri_attn.h"
 
 #include <algorithm>
@@ -78,7 +83,7 @@ DbMode ResolveDbMode() {
   return DbMode::kSlab;
 }
 
-int ResolveDbSlabs(int nq_tiles, int H, int nbg) {
+int ResolveDbSlabs(int nq_tiles, int H, int nbg, int T = 1) {
   const std::string raw = LowerEnv("METALJAX_FLASH_DB_SLABS");
   if (!raw.empty() && raw != "auto") {
     char* end = nullptr;
@@ -89,7 +94,7 @@ int ResolveDbSlabs(int nq_tiles, int H, int nbg) {
   }
   // Adaptive power-of-2 slab count capped at 8: keeps TGs >= ~512 to hide
   // latency on 40-core M5 Max while collapsing N>=1024 dBslab to 32-50 MiB.
-  const long xy_tgs = long(nq_tiles) * long(H);
+  const long xy_tgs = long(T) * long(nq_tiles) * long(H);
   int slabs = kDefaultMaxDbSlabs;
   if (xy_tgs >= kAutoTargetDqTgs) {
     slabs = 1;
@@ -195,6 +200,20 @@ inline void store_frag_rows(const thread frag_f32& src, device bf16* dst,
   }
 }
 
+inline void copy_tile_bf16_rows(const device bf16* src, device bf16* dst,
+                                int row_off, int col_off, int max_rows,
+                                int src_ld, int dst_ld, short2 sc) {
+  int r0 = row_off + sc.y, r1 = r0 + 8;
+  if (r0 < max_rows) {
+    *(device bf16x4*)(dst + long(r0) * dst_ld + col_off + sc.x) =
+        *(const device bf16x4*)(src + long(r0) * src_ld + col_off + sc.x);
+  }
+  if (r1 < max_rows) {
+    *(device bf16x4*)(dst + long(r1) * dst_ld + col_off + sc.x) =
+        *(const device bf16x4*)(src + long(r1) * src_ld + col_off + sc.x);
+  }
+}
+
 template <bool trans_b>
 inline void nax_mma_16x32x16(
     thread frag_f32& c0, thread frag_f32& c1,
@@ -257,20 +276,36 @@ inline void row_sum_reduce(const thread frag_f32& f0, const thread frag_f32& f1,
 )MSL";
 
 // Forward body generator (16x32 tile per simdgroup):
-// qkvg=false takes Q,K,V[B,N,H,D]; qkvg=true takes QKVG[B,N,4,H,D] + gb[H,D]
-std::string MakeFwdBody(int D, bool qkvg) {
+// qkvg=false takes Q,K,V[T?,B,N,H,D]; qkvg=true takes QKVG[T?,B,N,4,H,D] + gb[Tg?,H,D]
+std::string MakeFwdBody(int D, bool qkvg, bool batched = false) {
   std::ostringstream ss;
-  if (qkvg) {
-    ss << "const int N = QKVG_shape[1], H = QKVG_shape[3];\n"
-       << "const int hd = H * " << D << ";\n"
-       << "const int ld = 4 * hd;\n";
+  if (batched) {
+    if (qkvg) {
+      ss << "const int B = QKVG_shape[1], N = QKVG_shape[2], H = QKVG_shape[4];\n"
+         << "const int hd = H * " << D << ";\n"
+         << "const int ld = 4 * hd;\n";
+    } else {
+      ss << "const int B = Q_shape[1], N = Q_shape[2], H = Q_shape[3];\n"
+         << "const int hd = H * " << D << ";\n"
+         << "const int ld = hd;\n";
+    }
+    ss << "const int tb = int(threadgroup_position_in_grid.z);\n"
+       << "const int t = tb / B;\n"
+       << "const int b = tb - t * B;\n";
   } else {
-    ss << "const int N = Q_shape[1], H = Q_shape[2];\n"
-       << "const int hd = H * " << D << ";\n"
-       << "const int ld = hd;\n";
+    if (qkvg) {
+      ss << "const int N = QKVG_shape[1], H = QKVG_shape[3];\n"
+         << "const int hd = H * " << D << ";\n"
+         << "const int ld = 4 * hd;\n";
+    } else {
+      ss << "const int N = Q_shape[1], H = Q_shape[2];\n"
+         << "const int hd = H * " << D << ";\n"
+         << "const int ld = hd;\n";
+    }
+    ss << "const int b = int(threadgroup_position_in_grid.z);\n"
+       << "const int tb = b;\n";
   }
-  ss << "const int b = int(threadgroup_position_in_grid.z);\n"
-     << "const int h = int(threadgroup_position_in_grid.y);\n"
+  ss << "const int h = int(threadgroup_position_in_grid.y);\n"
      << "const int q_block = int(threadgroup_position_in_grid.x);\n"
      << "const ushort lane = thread_index_in_simdgroup;\n"
      << "const ushort sg = simdgroup_index_in_threadgroup;\n"
@@ -278,25 +313,38 @@ std::string MakeFwdBody(int D, bool qkvg) {
      << "if (q0 >= N) return;\n"
      << "const short2 sc = nax_coord(lane);\n";
   if (qkvg) {
-    ss << "const long base_b = long(b) * long(N) * long(ld) + long(h) * " << D << ";\n"
+    ss << "const long base_b = long(tb) * long(N) * long(ld) + long(h) * " << D << ";\n"
        << "const device bf16* Qp = QKVG + base_b;\n"
        << "const device bf16* Kp = QKVG + base_b + hd;\n"
        << "const device bf16* Vp = QKVG + base_b + 2 * hd;\n"
-       << "const device bf16* Gatep = QKVG + base_b + 3 * hd;\n"
-       << "const device bf16* gbp = gb + long(h) * " << D << ";\n"
-       << "device bf16* Yp = Y + long(b) * long(N) * long(hd) + long(h) * " << D << ";\n";
+       << "const device bf16* Gatep = QKVG + base_b + 3 * hd;\n";
+    if (batched) {
+      ss << "const long gt = (gb_shape[0] == 1) ? 0 : long(t);\n"
+         << "const device bf16* gbp = gb + (gt * long(H) + long(h)) * " << D << ";\n";
+    } else {
+      ss << "const device bf16* gbp = gb + long(h) * " << D << ";\n";
+    }
+    ss << "device bf16* Yp = Y + long(tb) * long(N) * long(hd) + long(h) * " << D << ";\n";
   } else {
-    ss << "const long bh_off = long(b) * long(N) * long(ld) + long(h) * " << D << ";\n"
+    ss << "const long bh_off = long(tb) * long(N) * long(ld) + long(h) * " << D << ";\n"
        << "const device bf16* Qp = Q + bh_off;\n"
        << "const device bf16* Kp = K + bh_off;\n"
        << "const device bf16* Vp = V + bh_off;\n"
        << "device bf16* Yp = Y + bh_off;\n";
   }
-  ss << "device float* Lp = L + (long(b) * H + long(h)) * long(N) * 2;\n"
-     << "const long mb = (mask_shape[0] == 1) ? 0 : long(b);\n"
-     << "const auto mp = mask + mb * long(N);\n"
-     << "const auto bp = bias + long(h) * long(N) * long(N);\n"
-     << "frag_bf16 qf0" << (D == 32 ? ", qf1" : "") << ";\n"
+  ss << "device float* Lp = L + (long(tb) * H + long(h)) * long(N) * 2;\n";
+  if (batched) {
+    ss << "const long mt = (mask_shape[0] == 1) ? 0 : long(t);\n"
+       << "const long mb = (mask_shape[1] == 1) ? 0 : long(b);\n"
+       << "const auto mp = mask + (mt * long(mask_shape[1]) + mb) * long(N);\n"
+       << "const long bt = (bias_shape[0] == 1) ? 0 : long(t);\n"
+       << "const auto bp = bias + (bt * long(H) + long(h)) * long(N) * long(N);\n";
+  } else {
+    ss << "const long mb = (mask_shape[0] == 1) ? 0 : long(b);\n"
+       << "const auto mp = mask + mb * long(N);\n"
+       << "const auto bp = bias + long(h) * long(N) * long(N);\n";
+  }
+  ss << "frag_bf16 qf0" << (D == 32 ? ", qf1" : "") << ";\n"
      << "const bool q_full = (q0 + 16 <= N);\n"
      << "if (q_full) {\n"
      << "  load_frag_vec(qf0, Qp, q0, 0, ld, sc);\n"
@@ -461,19 +509,35 @@ std::string MakeFwdBody(int D, bool qkvg) {
 // Register-tight M5 NAX 32x32 forward tile (2x16 query blocking per simdgroup):
 // halves K/V/mask device reads while dropping cde33c8's live frag_f32 p arrays
 // (~160 regs -> ~96 regs for D=32) and overlapping V loads with softmax ALU.
-std::string MakeFwdV3Body(int D, bool qkvg) {
+std::string MakeFwdV3Body(int D, bool qkvg, bool batched = false) {
   std::ostringstream ss;
-  if (qkvg) {
-    ss << "const int N = QKVG_shape[1], H = QKVG_shape[3];\n"
-       << "const int hd = H * " << D << ";\n"
-       << "const int ld = 4 * hd;\n";
+  if (batched) {
+    if (qkvg) {
+      ss << "const int B = QKVG_shape[1], N = QKVG_shape[2], H = QKVG_shape[4];\n"
+         << "const int hd = H * " << D << ";\n"
+         << "const int ld = 4 * hd;\n";
+    } else {
+      ss << "const int B = Q_shape[1], N = Q_shape[2], H = Q_shape[3];\n"
+         << "const int hd = H * " << D << ";\n"
+         << "const int ld = hd;\n";
+    }
+    ss << "const int tb = int(threadgroup_position_in_grid.z);\n"
+       << "const int t = tb / B;\n"
+       << "const int b = tb - t * B;\n";
   } else {
-    ss << "const int N = Q_shape[1], H = Q_shape[2];\n"
-       << "const int hd = H * " << D << ";\n"
-       << "const int ld = hd;\n";
+    if (qkvg) {
+      ss << "const int N = QKVG_shape[1], H = QKVG_shape[3];\n"
+         << "const int hd = H * " << D << ";\n"
+         << "const int ld = 4 * hd;\n";
+    } else {
+      ss << "const int N = Q_shape[1], H = Q_shape[2];\n"
+         << "const int hd = H * " << D << ";\n"
+         << "const int ld = hd;\n";
+    }
+    ss << "const int b = int(threadgroup_position_in_grid.z);\n"
+       << "const int tb = b;\n";
   }
-  ss << "const int b = int(threadgroup_position_in_grid.z);\n"
-     << "const int h = int(threadgroup_position_in_grid.y);\n"
+  ss << "const int h = int(threadgroup_position_in_grid.y);\n"
      << "const int q_block = int(threadgroup_position_in_grid.x);\n"
      << "const ushort lane = thread_index_in_simdgroup;\n"
      << "const ushort sg = simdgroup_index_in_threadgroup;\n"
@@ -483,25 +547,38 @@ std::string MakeFwdV3Body(int D, bool qkvg) {
      << "const bool has_q1 = (q1 < N);\n"
      << "const short2 sc = nax_coord(lane);\n";
   if (qkvg) {
-    ss << "const long base_b = long(b) * long(N) * long(ld) + long(h) * " << D << ";\n"
+    ss << "const long base_b = long(tb) * long(N) * long(ld) + long(h) * " << D << ";\n"
        << "const device bf16* Qp = QKVG + base_b;\n"
        << "const device bf16* Kp = QKVG + base_b + hd;\n"
        << "const device bf16* Vp = QKVG + base_b + 2 * hd;\n"
-       << "const device bf16* Gatep = QKVG + base_b + 3 * hd;\n"
-       << "const device bf16* gbp = gb + long(h) * " << D << ";\n"
-       << "device bf16* Yp = Y + long(b) * long(N) * long(hd) + long(h) * " << D << ";\n";
+       << "const device bf16* Gatep = QKVG + base_b + 3 * hd;\n";
+    if (batched) {
+      ss << "const long gt = (gb_shape[0] == 1) ? 0 : long(t);\n"
+         << "const device bf16* gbp = gb + (gt * long(H) + long(h)) * " << D << ";\n";
+    } else {
+      ss << "const device bf16* gbp = gb + long(h) * " << D << ";\n";
+    }
+    ss << "device bf16* Yp = Y + long(tb) * long(N) * long(hd) + long(h) * " << D << ";\n";
   } else {
-    ss << "const long bh_off = long(b) * long(N) * long(ld) + long(h) * " << D << ";\n"
+    ss << "const long bh_off = long(tb) * long(N) * long(ld) + long(h) * " << D << ";\n"
        << "const device bf16* Qp = Q + bh_off;\n"
        << "const device bf16* Kp = K + bh_off;\n"
        << "const device bf16* Vp = V + bh_off;\n"
        << "device bf16* Yp = Y + bh_off;\n";
   }
-  ss << "device float* Lp = L + (long(b) * H + long(h)) * long(N) * 2;\n"
-     << "const long mb = (mask_shape[0] == 1) ? 0 : long(b);\n"
-     << "const auto mp = mask + mb * long(N);\n"
-     << "const auto bp = bias + long(h) * long(N) * long(N);\n"
-     << "frag_bf16 qfa0, qfb0" << (D == 32 ? ", qfa1, qfb1" : "") << ";\n"
+  ss << "device float* Lp = L + (long(tb) * H + long(h)) * long(N) * 2;\n";
+  if (batched) {
+    ss << "const long mt = (mask_shape[0] == 1) ? 0 : long(t);\n"
+       << "const long mb = (mask_shape[1] == 1) ? 0 : long(b);\n"
+       << "const auto mp = mask + (mt * long(mask_shape[1]) + mb) * long(N);\n"
+       << "const long bt = (bias_shape[0] == 1) ? 0 : long(t);\n"
+       << "const auto bp = bias + (bt * long(H) + long(h)) * long(N) * long(N);\n";
+  } else {
+    ss << "const long mb = (mask_shape[0] == 1) ? 0 : long(b);\n"
+       << "const auto mp = mask + mb * long(N);\n"
+       << "const auto bp = bias + long(h) * long(N) * long(N);\n";
+  }
+  ss << "frag_bf16 qfa0, qfb0" << (D == 32 ? ", qfa1, qfb1" : "") << ";\n"
      << "const bool q_full = (q0 + 32 <= N);\n"
      << "const bool n_aligned4 = ((N & 3) == 0);\n"
      << "if (q_full) {\n"
@@ -783,78 +860,168 @@ std::string MakeFwdV3Body(int D, bool qkvg) {
   return ss.str();
 }
 
-std::string MakeBwdDrowBody(int D, bool qkvg) {
+std::string MakeBwdDrowBody(int D, bool qkvg, bool batched = false) {
   std::ostringstream ss;
   if (!qkvg) {
-    ss << "const uint B = uint(G_shape[0]), N = uint(G_shape[1]), H = uint(G_shape[2]);\n"
-       << "const uint total = B * N * H;\n"
-       << "const uint idx = threadgroup_position_in_grid.x * 8 + simdgroup_index_in_threadgroup;\n"
-       << "if (idx >= total) return;\n"
-       << "const uint lane = thread_index_in_simdgroup;\n"
-       << "const long base = long(idx) * " << D << ";\n"
-       << "float v = (lane < " << D << "u) ? (float(G[base + lane]) * float(Y[base + lane])) : 0.0f;\n"
-       << "float s = simd_sum(v);\n"
-       << "if (lane == 0) {\n"
-       << "  uint h = idx % H; uint t = idx / H; uint n = t % N; uint b = t / N;\n"
-       << "  D[(long(b) * H + long(h)) * long(N) + n] = s;\n"
-       << "}\n";
+    if (batched) {
+      ss << "const long T = long(G_shape[0]), B = long(G_shape[1]), N = long(G_shape[2]), H = long(G_shape[3]);\n"
+         << "const long total = T * B * N * H;\n"
+         << "const long idx = long(threadgroup_position_in_grid.x) * 8 + long(simdgroup_index_in_threadgroup);\n"
+         << "if (idx >= total) return;\n"
+         << "const uint lane = thread_index_in_simdgroup;\n"
+         << "const long base = idx * " << D << ";\n"
+         << "float v = (lane < " << D << "u) ? (float(G[base + lane]) * float(Y[base + lane])) : 0.0f;\n"
+         << "float s = simd_sum(v);\n"
+         << "if (lane == 0) {\n"
+         << "  long h = idx % H; long tmp = idx / H; long n = tmp % N; long tb = tmp / N;\n"
+         << "  D[(tb * H + h) * N + n] = s;\n"
+         << "}\n";
+    } else {
+      ss << "const uint B = uint(G_shape[0]), N = uint(G_shape[1]), H = uint(G_shape[2]);\n"
+         << "const uint total = B * N * H;\n"
+         << "const uint idx = threadgroup_position_in_grid.x * 8 + simdgroup_index_in_threadgroup;\n"
+         << "if (idx >= total) return;\n"
+         << "const uint lane = thread_index_in_simdgroup;\n"
+         << "const long base = long(idx) * " << D << ";\n"
+         << "float v = (lane < " << D << "u) ? (float(G[base + lane]) * float(Y[base + lane])) : 0.0f;\n"
+         << "float s = simd_sum(v);\n"
+         << "if (lane == 0) {\n"
+         << "  uint h = idx % H; uint t = idx / H; uint n = t % N; uint b = t / N;\n"
+         << "  D[(long(b) * H + long(h)) * long(N) + n] = s;\n"
+         << "}\n";
+    }
   } else {
-    ss << "const uint B = uint(G_out_shape[0]), N = uint(G_out_shape[1]), H = uint(G_out_shape[2]);\n"
-       << "const uint total = B * N * H;\n"
-       << "const uint idx = threadgroup_position_in_grid.x * 8 + simdgroup_index_in_threadgroup;\n"
-       << "if (idx >= total) return;\n"
-       << "const uint lane = thread_index_in_simdgroup;\n"
-       << "const uint h = idx % H; const uint bn = idx / H;\n"
-       << "const long base = long(idx) * " << D << ";\n"
-       << "const long hd = long(H) * " << D << ";\n"
-       << "const long g_off = long(bn) * 4 * hd + 3 * hd + long(h) * " << D << ";\n"
-       << "float v = 0.0f;\n"
-       << "if (lane < " << D << "u) {\n"
-       << "  float go = float(G_out[base + lane]);\n"
-       << "  float yg = float(Y_gated[base + lane]);\n"
-       << "  float gt = float(QKVG[g_off + lane]) + float(gb[long(h) * " << D << " + lane]);\n"
-       << "  float sg = 1.0f / (1.0f + exp(-gt));\n"
-       << "  v = go * yg;\n"
-       << "  G_attn[base + lane] = bfloat16_t(go * sg);\n"
-       << "  dGate[base + lane] = bfloat16_t(v * (1.0f - sg));\n"
-       << "}\n"
-       << "float s = simd_sum(v);\n"
-       << "if (lane == 0) {\n"
-       << "  uint n = bn % N; uint b = bn / N;\n"
-       << "  D[(long(b) * H + long(h)) * long(N) + n] = s;\n"
-       << "}\n";
+    if (batched) {
+      ss << "const long T = long(G_out_shape[0]), B = long(G_out_shape[1]), N = long(G_out_shape[2]), H = long(G_out_shape[3]);\n"
+         << "const long total = T * B * N * H;\n"
+         << "const long idx = long(threadgroup_position_in_grid.x) * 8 + long(simdgroup_index_in_threadgroup);\n"
+         << "if (idx >= total) return;\n"
+         << "const uint lane = thread_index_in_simdgroup;\n"
+         << "const long h = idx % H; const long tbn = idx / H;\n"
+         << "const long n = tbn % N; const long tb = tbn / N; const long t = tb / B;\n"
+         << "const long base = idx * " << D << ";\n"
+         << "const long hd = H * " << D << ";\n"
+         << "const long g_off = tbn * 4 * hd + 3 * hd + h * " << D << ";\n"
+         << "const long gt = (gb_shape[0] == 1) ? 0 : t;\n"
+         << "const long gb_off = (gt * H + h) * " << D << ";\n"
+         << "float v = 0.0f;\n"
+         << "if (lane < " << D << "u) {\n"
+         << "  float go = float(G_out[base + lane]);\n"
+         << "  float yg = float(Y_gated[base + lane]);\n"
+         << "  float gt_v = float(QKVG[g_off + lane]) + float(gb[gb_off + lane]);\n"
+         << "  float sg = 1.0f / (1.0f + exp(-gt_v));\n"
+         << "  v = go * yg;\n"
+         << "  G_attn[base + lane] = bfloat16_t(go * sg);\n"
+         << "  dGate[base + lane] = bfloat16_t(v * (1.0f - sg));\n"
+         << "}\n"
+         << "float s = simd_sum(v);\n"
+         << "if (lane == 0) {\n"
+         << "  D[(tb * H + h) * N + n] = s;\n"
+         << "}\n";
+    } else {
+      ss << "const uint B = uint(G_out_shape[0]), N = uint(G_out_shape[1]), H = uint(G_out_shape[2]);\n"
+         << "const uint total = B * N * H;\n"
+         << "const uint idx = threadgroup_position_in_grid.x * 8 + simdgroup_index_in_threadgroup;\n"
+         << "if (idx >= total) return;\n"
+         << "const uint lane = thread_index_in_simdgroup;\n"
+         << "const uint h = idx % H; const uint bn = idx / H;\n"
+         << "const long base = long(idx) * " << D << ";\n"
+         << "const long hd = long(H) * " << D << ";\n"
+         << "const long g_off = long(bn) * 4 * hd + 3 * hd + long(h) * " << D << ";\n"
+         << "float v = 0.0f;\n"
+         << "if (lane < " << D << "u) {\n"
+         << "  float go = float(G_out[base + lane]);\n"
+         << "  float yg = float(Y_gated[base + lane]);\n"
+         << "  float gt = float(QKVG[g_off + lane]) + float(gb[long(h) * " << D << " + lane]);\n"
+         << "  float sg = 1.0f / (1.0f + exp(-gt));\n"
+         << "  v = go * yg;\n"
+         << "  G_attn[base + lane] = bfloat16_t(go * sg);\n"
+         << "  dGate[base + lane] = bfloat16_t(v * (1.0f - sg));\n"
+         << "}\n"
+         << "float s = simd_sum(v);\n"
+         << "if (lane == 0) {\n"
+         << "  uint n = bn % N; uint b = bn / N;\n"
+         << "  D[(long(b) * H + long(h)) * long(N) + n] = s;\n"
+         << "}\n";
+    }
   }
   return ss.str();
 }
 
 // NAX Backward dQ + dBias:
-// db_o_n2=true:  bounded fixed-slab O(N^2) FP32 dBslab[S, H, N, N] via contiguous
+// db_o_n2=true:  bounded fixed-slab O(N^2) FP32 dBslab[T?, S, H, N, N] via contiguous
 //                batch-group loop per slab (zero atomics, 100% deterministic FP32),
 //                with vectorized RMW + top-of-loop dBp prefetch.
-// db_o_n2=false: legacy fbc4 O(N^3) BF16 dBpart[nbg, H, N, N] (1 bg per TG, vectorized).
+// db_o_n2=false: legacy fbc4 O(N^3) BF16 dBpart[T?, nbg, H, N, N] (1 bg per TG, vectorized).
 // bg_warps in {4, 8}; dbuf=true double-buffers ds_smem (allowed only for bg_warps=4).
-std::string MakeBwdDqBody(int D, bool qkvg, bool db_o_n2, int bg_warps, bool dbuf) {
+// batched=true adds outer trajectory axis T (independent mask[t], bias[t], dBslab[t]).
+// direct_pack4=true (qkvg only) writes dQ into dQKVG slot 0 and copies dGate into slot 3.
+std::string MakeBwdDqBody(int D, bool qkvg, bool db_o_n2, int bg_warps, bool dbuf,
+                          bool batched = false, bool direct_pack4 = false,
+                          bool emit_smem_decl = true) {
   const bool use_vec4 = (bg_warps == 4);
   const char* db_vec_f = use_vec4 ? "float4" : "float2";
   const int db_vec_n = use_vec4 ? 4 : 2;
   const int smem_floats = bg_warps * 512;
   const int smem_vec4s = smem_floats / 4;
+  const bool use_slabs_tpl = db_o_n2 && (batched || direct_pack4);
   std::ostringstream ss;
-  if (qkvg) {
-    ss << "const int B = QKVG_shape[0], N = QKVG_shape[1], H = QKVG_shape[3];\n"
-       << "const int hd = H * " << D << "; const int ld = 4 * hd;\n";
+  if (batched) {
+    if (qkvg) {
+      ss << "const int T = QKVG_shape[0], B = QKVG_shape[1], N = QKVG_shape[2], H = QKVG_shape[4];\n"
+         << "const int hd = H * " << D << "; const int ld = 4 * hd;\n";
+    } else {
+      ss << "const int T = Q_shape[0], B = Q_shape[1], N = Q_shape[2], H = Q_shape[3];\n"
+         << "const int hd = H * " << D << "; const int ld = hd;\n";
+    }
+    ss << "(void)T;\n";
   } else {
-    ss << "const int B = Q_shape[0], N = Q_shape[1], H = Q_shape[2];\n"
-       << "const int hd = H * " << D << "; const int ld = hd;\n";
+    if (qkvg) {
+      ss << "const int B = QKVG_shape[0], N = QKVG_shape[1], H = QKVG_shape[3];\n"
+         << "const int hd = H * " << D << "; const int ld = 4 * hd;\n";
+    } else {
+      ss << "const int B = Q_shape[0], N = Q_shape[1], H = Q_shape[2];\n"
+         << "const int hd = H * " << D << "; const int ld = hd;\n";
+    }
   }
   ss << "const int q0 = int(threadgroup_position_in_grid.x) * 16;\n"
      << "const int h = int(threadgroup_position_in_grid.y);\n"
      << "const int z_id = int(threadgroup_position_in_grid.z);\n"
      << "const ushort lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;\n"
      << "const uint tid = uint(sg) * 32u + uint(lane);\n"
-     << "const short2 sc = nax_coord(lane);\n"
-     << "const auto bp = bias + long(h) * long(N) * long(N);\n"
-     << "const bool q_full = (q0 + 16 <= N);\n"
+     << "const short2 sc = nax_coord(lane);\n";
+  if (db_o_n2) {
+    ss << "const long nbg = (long(B) + " << (bg_warps - 1) << ") / " << bg_warps << ";\n"
+       << "const long S = " << (use_slabs_tpl ? "long(SLABS)" : "long(threadgroups_per_grid.z)") << ";\n";
+    if (batched) {
+      ss << "const int t = z_id / int(S);\n"
+         << "const int slab = z_id - t * int(S);\n"
+         << "const long bt = (bias_shape[0] == 1) ? 0 : long(t);\n"
+         << "const auto bp = bias + (bt * long(H) + long(h)) * long(N) * long(N);\n"
+         << "device float* dBp = dBslab + ((long(t) * S + long(slab)) * long(H) + long(h)) * long(N) * long(N);\n";
+    } else {
+      ss << "const int slab = z_id;\n"
+         << "const auto bp = bias + long(h) * long(N) * long(N);\n"
+         << "device float* dBp = dBslab + (long(slab) * long(H) + long(h)) * long(N) * long(N);\n";
+    }
+    ss << "const int bg_begin = int((long(slab) * nbg) / S);\n"
+       << "const int bg_end = int(((long(slab) + 1) * nbg) / S);\n";
+  } else {
+    if (batched) {
+      ss << "const long nbg = (long(B) + " << (bg_warps - 1) << ") / " << bg_warps << ";\n"
+         << "const int t = z_id / int(nbg);\n"
+         << "const int slab = z_id - t * int(nbg);\n"
+         << "const long bt = (bias_shape[0] == 1) ? 0 : long(t);\n"
+         << "const auto bp = bias + (bt * long(H) + long(h)) * long(N) * long(N);\n"
+         << "device bf16* dBp = dBpart + ((long(t) * nbg + long(slab)) * long(H) + long(h)) * long(N) * long(N);\n";
+    } else {
+      ss << "const int slab = z_id;\n"
+         << "const auto bp = bias + long(h) * long(N) * long(N);\n"
+         << "device bf16* dBp = dBpart + (long(slab) * long(H) + long(h)) * long(N) * long(N);\n";
+    }
+    ss << "const int bg_begin = slab, bg_end = slab + 1;\n";
+  }
+  ss << "const bool q_full = (q0 + 16 <= N);\n"
      << "const bool n_aligned4 = ((N & 3) == 0);\n"
      << "const bool db_align_ok = " << (use_vec4 ? "n_aligned4" : "((N & 1) == 0)") << ";\n"
      << "const int r0 = q0 + sc.y, r1 = r0 + 8;\n"
@@ -865,20 +1032,12 @@ std::string MakeBwdDqBody(int D, bool qkvg, bool db_o_n2, int bg_warps, bool dbu
      << "const int db_row_l = " << (use_vec4 ? "int(tid >> 3)" : "int(tid >> 4)") << ";\n"
      << "const int db_col_l = " << (use_vec4 ? "int(tid & 7u) * 4" : "int(tid & 15u) * 2") << ";\n"
      << "const int db_gr = q0 + db_row_l;\n"
-     << "const bool db_gr_ok = (db_gr < N);\n"
-     << "threadgroup float4 ds_smem4[" << (dbuf ? (2 * smem_vec4s) : smem_vec4s) << "];\n";
+     << "const bool db_gr_ok = (db_gr < N);\n";
+  if (emit_smem_decl) {
+    ss << "threadgroup float4 ds_smem4[" << (dbuf ? (2 * smem_vec4s) : smem_vec4s) << "];\n";
+  }
   if (dbuf) {
     ss << "int buf_base4 = 0;\n";
-  }
-  if (db_o_n2) {
-    ss << "const long nbg = (long(B) + " << (bg_warps - 1) << ") / " << bg_warps << ";\n"
-       << "const long S = long(threadgroups_per_grid.z);\n"
-       << "const int bg_begin = int((long(z_id) * nbg) / S);\n"
-       << "const int bg_end = int(((long(z_id) + 1) * nbg) / S);\n"
-       << "device float* dBp = dBslab + (long(z_id) * H + long(h)) * long(N) * long(N);\n";
-  } else {
-    ss << "const int bg_begin = z_id, bg_end = z_id + 1;\n"
-       << "device bf16* dBp = dBpart + (long(z_id) * H + long(h)) * long(N) * long(N);\n";
   }
   ss << "for (int bg = bg_begin; bg < bg_end; ++bg) {\n";
   if (db_o_n2) {
@@ -886,11 +1045,16 @@ std::string MakeBwdDqBody(int D, bool qkvg, bool db_o_n2, int bg_warps, bool dbu
   }
   ss << "  const int b = bg * " << bg_warps << " + int(sg);\n"
      << "  const bool b_ok = (b < B);\n"
-     << "  const int b_clamped = b_ok ? b : 0;\n"
-     << "  const long bh_hd = long(b_clamped) * long(N) * long(hd) + long(h) * " << D << ";\n"
-     << "  const long bhn_off = (long(b_clamped) * H + long(h)) * long(N);\n";
+     << "  const int b_clamped = b_ok ? b : 0;\n";
+  if (batched) {
+    ss << "  const long tb = long(t) * long(B) + long(b_clamped);\n";
+  } else {
+    ss << "  const long tb = long(b_clamped);\n";
+  }
+  ss << "  const long bh_hd = tb * long(N) * long(hd) + long(h) * " << D << ";\n"
+     << "  const long bhn_off = (tb * H + long(h)) * long(N);\n";
   if (qkvg) {
-    ss << "  const long base_b = long(b_clamped) * long(N) * long(ld) + long(h) * " << D << ";\n"
+    ss << "  const long base_b = tb * long(N) * long(ld) + long(h) * " << D << ";\n"
        << "  const device bf16* Qp = QKVG + base_b;\n"
        << "  const device bf16* Kp = QKVG + base_b + hd;\n"
        << "  const device bf16* Vp = QKVG + base_b + 2 * hd;\n";
@@ -899,12 +1063,24 @@ std::string MakeBwdDqBody(int D, bool qkvg, bool db_o_n2, int bg_warps, bool dbu
        << "  const device bf16* Kp = K + bh_hd;\n"
        << "  const device bf16* Vp = V + bh_hd;\n";
   }
-  ss << "  const device bf16* Gp = G + bh_hd;\n"
-     << "  device bf16* dQp = dQ + bh_hd;\n"
-     << "  const auto Lp = L + bhn_off * 2; const auto Dp = D + bhn_off;\n"
-     << "  const long mb = (mask_shape[0] == 1) ? 0 : long(b_clamped);\n"
-     << "  const auto mp = mask + mb * long(N);\n"
-     << "  frag_bf16 qf0, gf0" << (D == 32 ? ", qf1, gf1" : "") << ";\n"
+  ss << "  const device bf16* Gp = G + bh_hd;\n";
+  if (direct_pack4) {
+    ss << "  device bf16* dQp = dQKVG + base_b;\n"
+       << "  device bf16* dGp = dQKVG + base_b + 3 * hd;\n"
+       << "  const device bf16* dGatep = dGate + bh_hd;\n";
+  } else {
+    ss << "  device bf16* dQp = dQ + bh_hd;\n";
+  }
+  ss << "  const auto Lp = L + bhn_off * 2; const auto Dp = D + bhn_off;\n";
+  if (batched) {
+    ss << "  const long mt = (mask_shape[0] == 1) ? 0 : long(t);\n"
+       << "  const long mb = (mask_shape[1] == 1) ? 0 : long(b_clamped);\n"
+       << "  const auto mp = mask + (mt * long(mask_shape[1]) + mb) * long(N);\n";
+  } else {
+    ss << "  const long mb = (mask_shape[0] == 1) ? 0 : long(b_clamped);\n"
+       << "  const auto mp = mask + mb * long(N);\n";
+  }
+  ss << "  frag_bf16 qf0, gf0" << (D == 32 ? ", qf1, gf1" : "") << ";\n"
      << "  if (b_ok) {\n"
      << "    if (q_full) {\n"
      << "      load_frag_vec(qf0, Qp, q0, 0, ld, sc); load_frag_vec(gf0, Gp, q0, 0, hd, sc);\n"
@@ -1073,31 +1249,72 @@ std::string MakeBwdDqBody(int D, bool qkvg, bool db_o_n2, int bg_warps, bool dbu
   }
   ss << "  }\n"
      << "  if (b_ok) {\n"
-     << "    store_frag_rows(dqf0, dQp, q0, 0, N, hd, sc);\n"
-     << (D == 32 ? "    store_frag_rows(dqf1, dQp, q0, 16, N, hd, sc);\n" : "")
-     << "  }\n"
+     << "    store_frag_rows(dqf0, dQp, q0, 0, N, " << (direct_pack4 ? "ld" : "hd") << ", sc);\n"
+     << (D == 32 ? (std::string("    store_frag_rows(dqf1, dQp, q0, 16, N, ") + (direct_pack4 ? "ld" : "hd") + ", sc);\n") : "");
+  if (direct_pack4) {
+    ss << "    copy_tile_bf16_rows(dGatep, dGp, q0, 0, N, hd, ld, sc);\n"
+       << (D == 32 ? "    copy_tile_bf16_rows(dGatep, dGp, q0, 16, N, hd, ld, sc);\n" : "");
+  }
+  ss << "  }\n"
      << "}\n";
   return ss.str();
 }
 
-std::string MakeBwdDkvBody(int D, bool qkvg) {
+std::string MakeBwdDkvBody(int D, bool qkvg, bool batched = false,
+                          bool direct_pack4 = false, int dkv_warps = kDkvWarps) {
   std::ostringstream ss;
-  if (qkvg) {
-    ss << "const int N = QKVG_shape[1], H = QKVG_shape[3];\n"
-       << "const int hd = H * " << D << "; const int ld = 4 * hd;\n";
+  if (batched) {
+    if (qkvg) {
+      ss << "const int " << (direct_pack4 ? "T = QKVG_shape[0], " : "")
+         << "B = QKVG_shape[1], N = QKVG_shape[2], H = QKVG_shape[4];\n"
+         << "const int hd = H * " << D << "; const int ld = 4 * hd;\n";
+    } else {
+      ss << "const int B = Q_shape[1], N = Q_shape[2], H = Q_shape[3];\n"
+         << "const int hd = H * " << D << "; const int ld = hd;\n";
+    }
   } else {
-    ss << "const int N = Q_shape[1], H = Q_shape[2];\n"
-       << "const int hd = H * " << D << "; const int ld = hd;\n";
+    if (qkvg) {
+      ss << "const int B = QKVG_shape[0], N = QKVG_shape[1], H = QKVG_shape[3];\n"
+         << "const int hd = H * " << D << "; const int ld = 4 * hd;\n";
+    } else {
+      ss << "const int B = Q_shape[0], N = Q_shape[1], H = Q_shape[2];\n"
+         << "const int hd = H * " << D << "; const int ld = hd;\n";
+    }
   }
-  ss << "const int b = int(threadgroup_position_in_grid.z), h = int(threadgroup_position_in_grid.y);\n"
-     << "const int k_block = int(threadgroup_position_in_grid.x);\n"
-     << "const ushort lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;\n"
-     << "const int k0 = (k_block * " << kDkvWarps << " + int(sg)) * 16; if (k0 >= N) return;\n"
-     << "const short2 sc = nax_coord(lane);\n"
-     << "const long bh_hd = long(b) * long(N) * long(hd) + long(h) * " << D << ";\n"
-     << "const long bhn_off = (long(b) * H + long(h)) * long(N);\n";
+  ss << "const int h = int(threadgroup_position_in_grid.y);\n"
+     << "const ushort lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;\n";
+  if (direct_pack4) {
+    ss << "const int nq16 = (N + 15) / 16;\n"
+       << "const int dkv_z = int(threadgroup_position_in_grid.z) - gz_dq;\n"
+       << "const int dkv_warp = (dkv_z * nq16 + int(threadgroup_position_in_grid.x)) * " << dkv_warps << " + int(sg);\n"
+       << "const int tb_total = " << (batched ? "(T * B)" : "B") << ";\n"
+       << "if (dkv_warp >= tb_total * nq16) return;\n"
+       << "const int tb = dkv_warp / nq16;\n"
+       << "const int k0 = (dkv_warp - tb * nq16) * 16;\n";
+    if (batched) {
+      ss << "const int t = tb / B;\n"
+         << "const int b = tb - t * B;\n";
+    } else {
+      ss << "const int b = tb;\n";
+    }
+  } else {
+    if (batched) {
+      ss << "const int tb = int(threadgroup_position_in_grid.z);\n"
+         << "const int t = tb / B;\n"
+         << "const int b = tb - t * B;\n";
+    } else {
+      ss << "const int b = int(threadgroup_position_in_grid.z);\n"
+         << "const int tb = b;\n"
+         << "(void)B;\n";
+    }
+    ss << "const int k_block = int(threadgroup_position_in_grid.x);\n"
+       << "const int k0 = (k_block * " << dkv_warps << " + int(sg)) * 16; if (k0 >= N) return;\n";
+  }
+  ss << "const short2 sc = nax_coord(lane);\n"
+     << "const long bh_hd = long(tb) * long(N) * long(hd) + long(h) * " << D << ";\n"
+     << "const long bhn_off = (long(tb) * H + long(h)) * long(N);\n";
   if (qkvg) {
-    ss << "const long base_b = long(b) * long(N) * long(ld) + long(h) * " << D << ";\n"
+    ss << "const long base_b = long(tb) * long(N) * long(ld) + long(h) * " << D << ";\n"
        << "const device bf16* Qp = QKVG + base_b;\n"
        << "const device bf16* Kp = QKVG + base_b + hd;\n"
        << "const device bf16* Vp = QKVG + base_b + 2 * hd;\n";
@@ -1106,13 +1323,26 @@ std::string MakeBwdDkvBody(int D, bool qkvg) {
        << "const device bf16* Kp = K + bh_hd;\n"
        << "const device bf16* Vp = V + bh_hd;\n";
   }
-  ss << "const device bf16* Gp = G + bh_hd;\n"
-     << "device bf16* dKp = dK + bh_hd; device bf16* dVp = dV + bh_hd;\n"
-     << "const auto Lp = L + bhn_off * 2; const auto Dp = D + bhn_off;\n"
-     << "const long mb = (mask_shape[0] == 1) ? 0 : long(b);\n"
-     << "const auto mp = mask + mb * long(N);\n"
-     << "const auto btp = biasT + long(h) * long(N) * long(N);\n"
-     << "frag_bf16 kf0, vf0" << (D == 32 ? ", kf1, vf1" : "") << ";\n"
+  ss << "const device bf16* Gp = G + bh_hd;\n";
+  if (direct_pack4) {
+    ss << "device bf16* dKp = dQKVG + base_b + hd;\n"
+       << "device bf16* dVp = dQKVG + base_b + 2 * hd;\n";
+  } else {
+    ss << "device bf16* dKp = dK + bh_hd; device bf16* dVp = dV + bh_hd;\n";
+  }
+  ss << "const auto Lp = L + bhn_off * 2; const auto Dp = D + bhn_off;\n";
+  if (batched) {
+    ss << "const long mt = (mask_shape[0] == 1) ? 0 : long(t);\n"
+       << "const long mb = (mask_shape[1] == 1) ? 0 : long(b);\n"
+       << "const auto mp = mask + (mt * long(mask_shape[1]) + mb) * long(N);\n"
+       << "const long bt = (biasT_shape[0] == 1) ? 0 : long(t);\n"
+       << "const auto btp = biasT + (bt * long(H) + long(h)) * long(N) * long(N);\n";
+  } else {
+    ss << "const long mb = (mask_shape[0] == 1) ? 0 : long(b);\n"
+       << "const auto mp = mask + mb * long(N);\n"
+       << "const auto btp = biasT + long(h) * long(N) * long(N);\n";
+  }
+  ss << "frag_bf16 kf0, vf0" << (D == 32 ? ", kf1, vf1" : "") << ";\n"
      << "const bool k_full = (k0 + 16 <= N);\n"
      << "if (k_full) {\n"
      << "  load_frag_vec(kf0, Kp, k0, 0, ld, sc); load_frag_vec(vf0, Vp, k0, 0, ld, sc);\n"
@@ -1233,9 +1463,41 @@ std::string MakeBwdDkvBody(int D, bool qkvg) {
        << "  nax_mma_16x16x32<false>(dkf0, dst0, dst1, q00, q10);\n";
   }
   ss << "}\n"
-     << "store_frag_rows(dkf0, dKp, k0, 0, N, hd, sc);\n"
-     << "store_frag_rows(dvf0, dVp, k0, 0, N, hd, sc);\n"
-     << (D == 32 ? "store_frag_rows(dkf1, dKp, k0, 16, N, hd, sc);\nstore_frag_rows(dvf1, dVp, k0, 16, N, hd, sc);\n" : "");
+     << "store_frag_rows(dkf0, dKp, k0, 0, N, " << (direct_pack4 ? "ld" : "hd") << ", sc);\n"
+     << "store_frag_rows(dvf0, dVp, k0, 0, N, " << (direct_pack4 ? "ld" : "hd") << ", sc);\n"
+     << (D == 32
+             ? (std::string("store_frag_rows(dkf1, dKp, k0, 16, N, ") + (direct_pack4 ? "ld" : "hd") +
+                ", sc);\nstore_frag_rows(dvf1, dVp, k0, 16, N, " + (direct_pack4 ? "ld" : "hd") + ", sc);\n")
+             : "");
+  return ss.str();
+}
+
+// Combined single-dispatch NAX QKVG backward writing dQKVG directly:
+// - tg_z < gz_dq runs dq writing dQKVG slots {0, 3} + dBslab/dBpart
+// - tg_z >= gz_dq runs dkv writing dQKVG slots {1, 2}
+// Slots {0, 3} and {1, 2} are 100% disjoint (>= 32 bytes apart), zero races,
+// zero GetPack4Kernel(), zero separate dQ/dK/dV allocations.
+std::string MakeNaxDirectPack4Body(int D, bool db_o_n2, int bg_warps, bool dbuf, bool batched) {
+  const int smem_vec4s = (bg_warps * 512) / 4;
+  std::ostringstream ss;
+  ss << "threadgroup float4 ds_smem4[" << (dbuf ? (2 * smem_vec4s) : smem_vec4s) << "];\n";
+  if (batched) {
+    ss << "const int T_top = QKVG_shape[0];\n";
+  }
+  if (db_o_n2) {
+    ss << "const int gz_dq = " << (batched ? "(T_top * int(SLABS))" : "int(SLABS)") << ";\n";
+  } else {
+    ss << "const int B_top = " << (batched ? "QKVG_shape[1]" : "QKVG_shape[0]") << ";\n"
+       << "const int nbg_top = (B_top + " << (bg_warps - 1) << ") / " << bg_warps << ";\n"
+       << "const int gz_dq = " << (batched ? "(T_top * nbg_top)" : "nbg_top") << ";\n";
+  }
+  ss << "const int tg_z_top = int(threadgroup_position_in_grid.z);\n"
+     << "if (tg_z_top < gz_dq) {\n"
+     << MakeBwdDqBody(D, /*qkvg=*/true, db_o_n2, bg_warps, dbuf, batched,
+                      /*direct_pack4=*/true, /*emit_smem_decl=*/false)
+     << "} else {\n"
+     << MakeBwdDkvBody(D, /*qkvg=*/true, batched, /*direct_pack4=*/true, bg_warps)
+     << "}\n";
   return ss.str();
 }
 
@@ -1301,19 +1563,33 @@ inline float2 compute_pow2_scale(float vmax) {
 }
 
 // Portable simdgroup_matrix Forward: QB=32 (4 simdgroups x 8 rows), KT=16, LD=D+8.
-std::string MakeSgFwdBody(int D, bool qkvg) {
+std::string MakeSgFwdBody(int D, bool qkvg, bool batched = false) {
   const int DF = D / 8;
   const int LD = D + 8;
   std::ostringstream ss;
-  if (qkvg) {
-    ss << "const int N = QKVG_shape[1], H = QKVG_shape[3];\n"
-       << "const int hd = H * " << D << "; const int ld = 4 * hd;\n";
+  if (batched) {
+    if (qkvg) {
+      ss << "const int B = QKVG_shape[1], N = QKVG_shape[2], H = QKVG_shape[4];\n"
+         << "const int hd = H * " << D << "; const int ld = 4 * hd;\n";
+    } else {
+      ss << "const int B = Q_shape[1], N = Q_shape[2], H = Q_shape[3];\n"
+         << "const int hd = H * " << D << "; const int ld = hd;\n";
+    }
+    ss << "const int tb = int(threadgroup_position_in_grid.z);\n"
+       << "const int t = tb / B;\n"
+       << "const int b = tb - t * B;\n";
   } else {
-    ss << "const int N = Q_shape[1], H = Q_shape[2];\n"
-       << "const int hd = H * " << D << "; const int ld = hd;\n";
+    if (qkvg) {
+      ss << "const int N = QKVG_shape[1], H = QKVG_shape[3];\n"
+         << "const int hd = H * " << D << "; const int ld = 4 * hd;\n";
+    } else {
+      ss << "const int N = Q_shape[1], H = Q_shape[2];\n"
+         << "const int hd = H * " << D << "; const int ld = hd;\n";
+    }
+    ss << "const int b = int(threadgroup_position_in_grid.z);\n"
+       << "const int tb = b;\n";
   }
-  ss << "const int b = int(threadgroup_position_in_grid.z);\n"
-     << "const int h = int(threadgroup_position_in_grid.y);\n"
+  ss << "const int h = int(threadgroup_position_in_grid.y);\n"
      << "const int q0 = int(threadgroup_position_in_grid.x) * 32;\n"
      << "if (q0 >= N) return;\n"
      << "const ushort lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;\n"
@@ -1324,25 +1600,38 @@ std::string MakeSgFwdBody(int D, bool qkvg) {
      << "threadgroup mat_t* Ks = smem;\n"
      << "threadgroup mat_t* Vs = smem + 16 * LD;\n";
   if (qkvg) {
-    ss << "const long base_b = long(b) * long(N) * long(ld) + long(h) * " << D << ";\n"
+    ss << "const long base_b = long(tb) * long(N) * long(ld) + long(h) * " << D << ";\n"
        << "const device bf16* Qp = QKVG + base_b;\n"
        << "const device bf16* Kp = QKVG + base_b + hd;\n"
        << "const device bf16* Vp = QKVG + base_b + 2 * hd;\n"
-       << "const device bf16* Gatep = QKVG + base_b + 3 * hd;\n"
-       << "const device bf16* gbp = gb + long(h) * " << D << ";\n"
-       << "device bf16* Yp = Y + long(b) * long(N) * long(hd) + long(h) * " << D << ";\n";
+       << "const device bf16* Gatep = QKVG + base_b + 3 * hd;\n";
+    if (batched) {
+      ss << "const long gt = (gb_shape[0] == 1) ? 0 : long(t);\n"
+         << "const device bf16* gbp = gb + (gt * long(H) + long(h)) * " << D << ";\n";
+    } else {
+      ss << "const device bf16* gbp = gb + long(h) * " << D << ";\n";
+    }
+    ss << "device bf16* Yp = Y + long(tb) * long(N) * long(hd) + long(h) * " << D << ";\n";
   } else {
-    ss << "const long bh_off = long(b) * long(N) * long(ld) + long(h) * " << D << ";\n"
+    ss << "const long bh_off = long(tb) * long(N) * long(ld) + long(h) * " << D << ";\n"
        << "const device bf16* Qp = Q + bh_off;\n"
        << "const device bf16* Kp = K + bh_off;\n"
        << "const device bf16* Vp = V + bh_off;\n"
        << "device bf16* Yp = Y + bh_off;\n";
   }
-  ss << "device float* Lp = L + (long(b) * H + long(h)) * long(N) * 2;\n"
-     << "const long mb = (mask_shape[0] == 1) ? 0 : long(b);\n"
-     << "const auto mp = mask + mb * long(N);\n"
-     << "const auto bp = bias + long(h) * long(N) * long(N);\n"
-     << "{\n"
+  ss << "device float* Lp = L + (long(tb) * H + long(h)) * long(N) * 2;\n";
+  if (batched) {
+    ss << "const long mt = (mask_shape[0] == 1) ? 0 : long(t);\n"
+       << "const long mb = (mask_shape[1] == 1) ? 0 : long(b);\n"
+       << "const auto mp = mask + (mt * long(mask_shape[1]) + mb) * long(N);\n"
+       << "const long bt = (bias_shape[0] == 1) ? 0 : long(t);\n"
+       << "const auto bp = bias + (bt * long(H) + long(h)) * long(N) * long(N);\n";
+  } else {
+    ss << "const long mb = (mask_shape[0] == 1) ? 0 : long(b);\n"
+       << "const auto mp = mask + mb * long(N);\n"
+       << "const auto bp = bias + long(h) * long(N) * long(N);\n";
+  }
+  ss << "{\n"
      << "  const int qi = int(tid >> 2), q = q0 + qi;\n";
   if (D == 16) {
     ss << "  const int d = int(tid & 3u) * 4;\n"
@@ -1469,28 +1758,44 @@ std::string MakeSgFwdBody(int D, bool qkvg) {
 // Portable simdgroup_matrix Backward dQ + dBias:
 // BQ=8, KT=16, 4 simdgroups (each owns 1 batch b = bg*4 + sg with private staged
 // Ks/Vs slice of 32*LD mat_t; shared 2 KB ds_smem reduces across the 4 batches).
-// db_o_n2=true:  writes bounded FP32 dBslab[S, H, N, N] (zero atomics, deterministic).
-// db_o_n2=false: writes legacy BF16 dBpart[bg, H, N, N].
-std::string MakeSgBwdDqBody(int D, bool qkvg, bool use_bfloat, bool db_o_n2) {
+// db_o_n2=true:  writes bounded FP32 dBslab[T?, S, H, N, N] (zero atomics, deterministic).
+// db_o_n2=false: writes legacy BF16 dBpart[T?, nbg, H, N, N].
+std::string MakeSgBwdDqBody(int D, bool qkvg, bool use_bfloat, bool db_o_n2,
+                            bool batched = false, bool direct_pack4 = false,
+                            bool emit_smem_decl = true) {
   const int DF = D / 8;
   const int LD = D + 8;
+  const bool use_slabs_tpl = db_o_n2 && (batched || direct_pack4);
   std::ostringstream ss;
-  if (qkvg) {
-    ss << "const int B = QKVG_shape[0], N = QKVG_shape[1], H = QKVG_shape[3];\n"
-       << "const int hd = H * " << D << "; const int ld = 4 * hd;\n";
+  if (batched) {
+    if (qkvg) {
+      ss << "const int T = QKVG_shape[0], B = QKVG_shape[1], N = QKVG_shape[2], H = QKVG_shape[4];\n"
+         << "const int hd = H * " << D << "; const int ld = 4 * hd;\n";
+    } else {
+      ss << "const int T = Q_shape[0], B = Q_shape[1], N = Q_shape[2], H = Q_shape[3];\n"
+         << "const int hd = H * " << D << "; const int ld = hd;\n";
+    }
+    ss << "(void)T;\n";
   } else {
-    ss << "const int B = Q_shape[0], N = Q_shape[1], H = Q_shape[2];\n"
-       << "const int hd = H * " << D << "; const int ld = hd;\n";
+    if (qkvg) {
+      ss << "const int B = QKVG_shape[0], N = QKVG_shape[1], H = QKVG_shape[3];\n"
+         << "const int hd = H * " << D << "; const int ld = 4 * hd;\n";
+    } else {
+      ss << "const int B = Q_shape[0], N = Q_shape[1], H = Q_shape[2];\n"
+         << "const int hd = H * " << D << "; const int ld = hd;\n";
+    }
   }
   ss << "const int q0 = int(threadgroup_position_in_grid.x) * 8;\n"
      << "const int h = int(threadgroup_position_in_grid.y);\n"
      << "const int z_id = int(threadgroup_position_in_grid.z);\n"
      << "const ushort lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;\n"
      << "const uint tid = uint(sg) * 32u + uint(lane);\n"
-     << "constexpr int LD = " << LD << ", DF = " << DF << ";\n"
-     << "threadgroup mat_t smem[" << kBgWarps << " * 32 * LD];\n"
-     << "threadgroup float ds_smem[" << (kBgWarps * 128) << "];\n"
-     << "threadgroup mat_t* smem_sg = smem + int(sg) * (32 * LD);\n"
+     << "constexpr int LD = " << LD << ", DF = " << DF << ";\n";
+  if (emit_smem_decl) {
+    ss << "threadgroup mat_t smem[" << kBgWarps << " * 32 * LD];\n"
+       << "threadgroup float ds_smem[" << (kBgWarps * 128) << "];\n";
+  }
+  ss << "threadgroup mat_t* smem_sg = smem + int(sg) * (32 * LD);\n"
      << "threadgroup mat_t* Qs = smem_sg;\n"
      << "threadgroup mat_t* Gs = smem_sg + 8 * LD;\n"
      << "threadgroup mat_t* Ks = smem_sg;\n"
@@ -1498,32 +1803,57 @@ std::string MakeSgBwdDqBody(int D, bool qkvg, bool use_bfloat, bool db_o_n2) {
      << "const int sm = int(lane / 16) * 4 + int(lane % 8) / 2;\n"
      << "const int sn = (int(lane / 8) % 2) * 4 + int(lane % 2) * 2;\n"
      << "const int q_row = q0 + sm;\n"
-     << "const bool q_in = (q_row < N);\n"
-     << "const auto bp = bias + long(h) * long(N) * long(N);\n"
-     << "const auto brow = bp + long(q_in ? q_row : 0) * long(N);\n"
-     << "const float lo = -1.0e8f, hi = 1.0e8f;\n"
-     << "const int smem_base = int(sg) * 128;\n";
+     << "const bool q_in = (q_row < N);\n";
   if (db_o_n2) {
     ss << "const long nbg = (long(B) + " << (kBgWarps - 1) << ") / " << kBgWarps << ";\n"
-       << "const long S = long(threadgroups_per_grid.z);\n"
-       << "const int bg_begin = int((long(z_id) * nbg) / S);\n"
-       << "const int bg_end = int(((long(z_id) + 1) * nbg) / S);\n"
-       << "device float* dBp = dBslab + (long(z_id) * H + long(h)) * long(N) * long(N);\n";
+       << "const long S = " << (use_slabs_tpl ? "long(SLABS)" : "long(threadgroups_per_grid.z)") << ";\n";
+    if (batched) {
+      ss << "const int t = z_id / int(S);\n"
+         << "const int slab = z_id - t * int(S);\n"
+         << "const long bt = (bias_shape[0] == 1) ? 0 : long(t);\n"
+         << "const auto bp = bias + (bt * long(H) + long(h)) * long(N) * long(N);\n"
+         << "device float* dBp = dBslab + ((long(t) * S + long(slab)) * long(H) + long(h)) * long(N) * long(N);\n";
+    } else {
+      ss << "const int slab = z_id;\n"
+         << "const auto bp = bias + long(h) * long(N) * long(N);\n"
+         << "device float* dBp = dBslab + (long(slab) * long(H) + long(h)) * long(N) * long(N);\n";
+    }
+    ss << "const int bg_begin = int((long(slab) * nbg) / S);\n"
+       << "const int bg_end = int(((long(slab) + 1) * nbg) / S);\n";
   } else {
-    ss << "const int bg_begin = z_id, bg_end = z_id + 1;\n"
-       << "device bf16* dBp = dBpart + (long(z_id) * H + long(h)) * long(N) * long(N);\n";
+    if (batched) {
+      ss << "const long nbg = (long(B) + " << (kBgWarps - 1) << ") / " << kBgWarps << ";\n"
+         << "const int t = z_id / int(nbg);\n"
+         << "const int slab = z_id - t * int(nbg);\n"
+         << "const long bt = (bias_shape[0] == 1) ? 0 : long(t);\n"
+         << "const auto bp = bias + (bt * long(H) + long(h)) * long(N) * long(N);\n"
+         << "device bf16* dBp = dBpart + ((long(t) * nbg + long(slab)) * long(H) + long(h)) * long(N) * long(N);\n";
+    } else {
+      ss << "const int slab = z_id;\n"
+         << "const auto bp = bias + long(h) * long(N) * long(N);\n"
+         << "device bf16* dBp = dBpart + (long(slab) * long(H) + long(h)) * long(N) * long(N);\n";
+    }
+    ss << "const int bg_begin = slab, bg_end = slab + 1;\n";
   }
-  ss << "for (int bg = bg_begin; bg < bg_end; ++bg) {\n";
+  ss << "const auto brow = bp + long(q_in ? q_row : 0) * long(N);\n"
+     << "const float lo = -1.0e8f, hi = 1.0e8f;\n"
+     << "const int smem_base = int(sg) * 128;\n"
+     << "for (int bg = bg_begin; bg < bg_end; ++bg) {\n";
   if (db_o_n2) {
     ss << "  const bool first_bg = (bg == bg_begin);\n";
   }
   ss << "  const int b = bg * " << kBgWarps << " + int(sg);\n"
      << "  const bool b_ok = (b < B);\n"
-     << "  const int b_clamped = b_ok ? b : 0;\n"
-     << "  const long bh_hd = long(b_clamped) * long(N) * long(hd) + long(h) * " << D << ";\n"
-     << "  const long bhn_off = (long(b_clamped) * H + long(h)) * long(N);\n";
+     << "  const int b_clamped = b_ok ? b : 0;\n";
+  if (batched) {
+    ss << "  const long tb = long(t) * long(B) + long(b_clamped);\n";
+  } else {
+    ss << "  const long tb = long(b_clamped);\n";
+  }
+  ss << "  const long bh_hd = tb * long(N) * long(hd) + long(h) * " << D << ";\n"
+     << "  const long bhn_off = (tb * H + long(h)) * long(N);\n";
   if (qkvg) {
-    ss << "  const long base_b = long(b_clamped) * long(N) * long(ld) + long(h) * " << D << ";\n"
+    ss << "  const long base_b = tb * long(N) * long(ld) + long(h) * " << D << ";\n"
        << "  const device bf16* Qp = QKVG + base_b;\n"
        << "  const device bf16* Kp = QKVG + base_b + hd;\n"
        << "  const device bf16* Vp = QKVG + base_b + 2 * hd;\n";
@@ -1532,12 +1862,24 @@ std::string MakeSgBwdDqBody(int D, bool qkvg, bool use_bfloat, bool db_o_n2) {
        << "  const device bf16* Kp = K + bh_hd;\n"
        << "  const device bf16* Vp = V + bh_hd;\n";
   }
-  ss << "  const device bf16* Gp = G + bh_hd;\n"
-     << "  device bf16* dQp = dQ + bh_hd;\n"
-     << "  const auto Lp = L + bhn_off * 2; const auto Dp = D + bhn_off;\n"
-     << "  const long mb = (mask_shape[0] == 1) ? 0 : long(b_clamped);\n"
-     << "  const auto mp = mask + mb * long(N);\n"
-     << "  sg_mat qf[DF], gf[DF];\n"
+  ss << "  const device bf16* Gp = G + bh_hd;\n";
+  if (direct_pack4) {
+    ss << "  device bf16* dQp = dQKVG + base_b;\n"
+       << "  device bf16* dGp = dQKVG + base_b + 3 * hd;\n"
+       << "  const device bf16* dGatep = dGate + bh_hd;\n";
+  } else {
+    ss << "  device bf16* dQp = dQ + bh_hd;\n";
+  }
+  ss << "  const auto Lp = L + bhn_off * 2; const auto Dp = D + bhn_off;\n";
+  if (batched) {
+    ss << "  const long mt = (mask_shape[0] == 1) ? 0 : long(t);\n"
+       << "  const long mb = (mask_shape[1] == 1) ? 0 : long(b_clamped);\n"
+       << "  const auto mp = mask + (mt * long(mask_shape[1]) + mb) * long(N);\n";
+  } else {
+    ss << "  const long mb = (mask_shape[0] == 1) ? 0 : long(b_clamped);\n"
+       << "  const auto mp = mask + mb * long(N);\n";
+  }
+  ss << "  sg_mat qf[DF], gf[DF];\n"
      << "  simdgroup_float8x8 dqf[DF];\n"
      << "  LF_UNROLL for (int c = 0; c < DF; ++c) dqf[c] = simdgroup_float8x8(0);\n";
   if (!use_bfloat) {
@@ -1673,14 +2015,21 @@ std::string MakeSgBwdDqBody(int D, bool qkvg, bool use_bfloat, bool db_o_n2) {
      << "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
      << "  }\n"
      << "  if (rok) {\n"
-     << "    device bf16* dqp_row = dQp + long(q_row) * hd;\n"
-     << "    LF_UNROLL for (int c = 0; c < DF; ++c) {\n"
+     << "    device bf16* dqp_row = dQp + long(q_row) * " << (direct_pack4 ? "ld" : "hd") << ";\n";
+  if (direct_pack4) {
+    ss << "    device bf16* dgp_row = dGp + long(q_row) * ld;\n"
+       << "    const device bf16* dgsrc_row = dGatep + long(q_row) * hd;\n";
+  }
+  ss << "    LF_UNROLL for (int c = 0; c < DF; ++c) {\n"
      << "      thread auto& dqe = dqf[c].thread_elements();\n"
      << "      const int d = c * 8 + sn;\n";
   if (use_bfloat) {
     ss << "      *(device bf16x2*)(dqp_row + d) = bf16x2(bf16(dqe[0]), bf16(dqe[1]));\n";
   } else {
     ss << "      *(device bf16x2*)(dqp_row + d) = bf16x2(bf16(dqe[0] * inv_g_scale), bf16(dqe[1] * inv_g_scale));\n";
+  }
+  if (direct_pack4) {
+    ss << "      *(device bf16x2*)(dgp_row + d) = *(const device bf16x2*)(dgsrc_row + d);\n";
   }
   ss << "    }\n"
      << "  }\n"
@@ -1690,33 +2039,73 @@ std::string MakeSgBwdDqBody(int D, bool qkvg, bool use_bfloat, bool db_o_n2) {
 
 // Portable simdgroup_matrix Backward dK + dV:
 // BK=32 (4 simdgroups x 8 keys), QT=16, LD=D+8; all 4 simdgroups share staged Qs/Gs.
-std::string MakeSgBwdDkvBody(int D, bool qkvg, bool use_bfloat) {
+std::string MakeSgBwdDkvBody(int D, bool qkvg, bool use_bfloat,
+                             bool batched = false, bool direct_pack4 = false,
+                             bool emit_smem_decl = true) {
   const int DF = D / 8;
   const int LD = D + 8;
   std::ostringstream ss;
-  if (qkvg) {
-    ss << "const int N = QKVG_shape[1], H = QKVG_shape[3];\n"
-       << "const int hd = H * " << D << "; const int ld = 4 * hd;\n";
+  if (batched) {
+    if (qkvg) {
+      ss << "const int " << (direct_pack4 ? "T = QKVG_shape[0], " : "")
+         << "B = QKVG_shape[1], N = QKVG_shape[2], H = QKVG_shape[4];\n"
+         << "const int hd = H * " << D << "; const int ld = 4 * hd;\n";
+    } else {
+      ss << "const int B = Q_shape[1], N = Q_shape[2], H = Q_shape[3];\n"
+         << "const int hd = H * " << D << "; const int ld = hd;\n";
+    }
   } else {
-    ss << "const int N = Q_shape[1], H = Q_shape[2];\n"
-       << "const int hd = H * " << D << "; const int ld = hd;\n";
+    if (qkvg) {
+      ss << "const int B = QKVG_shape[0], N = QKVG_shape[1], H = QKVG_shape[3];\n"
+         << "const int hd = H * " << D << "; const int ld = 4 * hd;\n";
+    } else {
+      ss << "const int B = Q_shape[0], N = Q_shape[1], H = Q_shape[2];\n"
+         << "const int hd = H * " << D << "; const int ld = hd;\n";
+    }
   }
-  ss << "const int b = int(threadgroup_position_in_grid.z), h = int(threadgroup_position_in_grid.y);\n"
-     << "const int k0 = int(threadgroup_position_in_grid.x) * 32;\n"
-     << "if (k0 >= N) return;\n"
+  ss << "const int h = int(threadgroup_position_in_grid.y);\n";
+  if (direct_pack4) {
+    ss << "const int nk32 = (N + 31) / 32;\n"
+       << "const int gx = int(threadgroups_per_grid.x);\n"
+       << "const int local_tg = (int(threadgroup_position_in_grid.z) - gz_dq) * gx + int(threadgroup_position_in_grid.x);\n"
+       << "const int tb_total = " << (batched ? "(T * B)" : "B") << ";\n"
+       << "if (local_tg >= tb_total * nk32) return;\n"
+       << "const int tb = local_tg / nk32;\n"
+       << "const int k0 = (local_tg - tb * nk32) * 32;\n";
+    if (batched) {
+      ss << "const int t = tb / B;\n"
+         << "const int b = tb - t * B;\n";
+    } else {
+      ss << "const int b = tb;\n";
+    }
+  } else {
+    if (batched) {
+      ss << "const int tb = int(threadgroup_position_in_grid.z);\n"
+         << "const int t = tb / B;\n"
+         << "const int b = tb - t * B;\n";
+    } else {
+      ss << "const int b = int(threadgroup_position_in_grid.z);\n"
+         << "const int tb = b;\n"
+         << "(void)B;\n";
+    }
+    ss << "const int k0 = int(threadgroup_position_in_grid.x) * 32;\n";
+  }
+  ss << "if (k0 >= N) return;\n"
      << "const ushort lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;\n"
      << "const uint tid = uint(sg) * 32u + uint(lane);\n"
-     << "constexpr int LD = " << LD << ", DF = " << DF << ";\n"
-     << "threadgroup mat_t smem[32 * LD];\n"
-     << "threadgroup mat_t* Qs = smem;\n"
-     << "threadgroup mat_t* Gs = smem + 16 * LD;\n";
-  if (!use_bfloat) {
-    ss << "threadgroup float gmax_smem[4];\n";
+     << "constexpr int LD = " << LD << ", DF = " << DF << ";\n";
+  if (emit_smem_decl) {
+    ss << "threadgroup mat_t smem[32 * LD];\n";
+    if (!use_bfloat) {
+      ss << "threadgroup float gmax_smem[4];\n";
+    }
   }
-  ss << "const long bh_hd = long(b) * long(N) * long(hd) + long(h) * " << D << ";\n"
-     << "const long bhn_off = (long(b) * H + long(h)) * long(N);\n";
+  ss << "threadgroup mat_t* Qs = smem;\n"
+     << "threadgroup mat_t* Gs = smem + 16 * LD;\n"
+     << "const long bh_hd = long(tb) * long(N) * long(hd) + long(h) * " << D << ";\n"
+     << "const long bhn_off = (long(tb) * H + long(h)) * long(N);\n";
   if (qkvg) {
-    ss << "const long base_b = long(b) * long(N) * long(ld) + long(h) * " << D << ";\n"
+    ss << "const long base_b = long(tb) * long(N) * long(ld) + long(h) * " << D << ";\n"
        << "const device bf16* Qp = QKVG + base_b;\n"
        << "const device bf16* Kp = QKVG + base_b + hd;\n"
        << "const device bf16* Vp = QKVG + base_b + 2 * hd;\n";
@@ -1725,13 +2114,26 @@ std::string MakeSgBwdDkvBody(int D, bool qkvg, bool use_bfloat) {
        << "const device bf16* Kp = K + bh_hd;\n"
        << "const device bf16* Vp = V + bh_hd;\n";
   }
-  ss << "const device bf16* Gp = G + bh_hd;\n"
-     << "device bf16* dKp = dK + bh_hd; device bf16* dVp = dV + bh_hd;\n"
-     << "const auto Lp = L + bhn_off * 2; const auto Dp = D + bhn_off;\n"
-     << "const long mb = (mask_shape[0] == 1) ? 0 : long(b);\n"
-     << "const auto mp = mask + mb * long(N);\n"
-     << "const auto btp = biasT + long(h) * long(N) * long(N);\n"
-     << "// Stage K[k0..k0+31] and load kf\n"
+  ss << "const device bf16* Gp = G + bh_hd;\n";
+  if (direct_pack4) {
+    ss << "device bf16* dKp = dQKVG + base_b + hd;\n"
+       << "device bf16* dVp = dQKVG + base_b + 2 * hd;\n";
+  } else {
+    ss << "device bf16* dKp = dK + bh_hd; device bf16* dVp = dV + bh_hd;\n";
+  }
+  ss << "const auto Lp = L + bhn_off * 2; const auto Dp = D + bhn_off;\n";
+  if (batched) {
+    ss << "const long mt = (mask_shape[0] == 1) ? 0 : long(t);\n"
+       << "const long mb = (mask_shape[1] == 1) ? 0 : long(b);\n"
+       << "const auto mp = mask + (mt * long(mask_shape[1]) + mb) * long(N);\n"
+       << "const long bt = (biasT_shape[0] == 1) ? 0 : long(t);\n"
+       << "const auto btp = biasT + (bt * long(H) + long(h)) * long(N) * long(N);\n";
+  } else {
+    ss << "const long mb = (mask_shape[0] == 1) ? 0 : long(b);\n"
+       << "const auto mp = mask + mb * long(N);\n"
+       << "const auto btp = biasT + long(h) * long(N) * long(N);\n";
+  }
+  ss << "// Stage K[k0..k0+31] and load kf\n"
      << "{\n"
      << "  const int ki = int(tid >> 2), k = k0 + ki;\n";
   if (D == 16) {
@@ -1894,8 +2296,8 @@ std::string MakeSgBwdDkvBody(int D, bool qkvg, bool use_bfloat) {
   }
   ss << "}\n"
      << "if (kr_ok) {\n"
-     << "  device bf16* dkp_row = dKp + long(kr) * hd;\n"
-     << "  device bf16* dvp_row = dVp + long(kr) * hd;\n"
+     << "  device bf16* dkp_row = dKp + long(kr) * " << (direct_pack4 ? "ld" : "hd") << ";\n"
+     << "  device bf16* dvp_row = dVp + long(kr) * " << (direct_pack4 ? "ld" : "hd") << ";\n"
      << "  LF_UNROLL for (int c = 0; c < DF; ++c) {\n"
      << "    thread auto& dke = dkf[c].thread_elements();\n"
      << "    thread auto& dve = dvf[c].thread_elements();\n"
@@ -1903,6 +2305,37 @@ std::string MakeSgBwdDkvBody(int D, bool qkvg, bool use_bfloat) {
      << "    *(device bf16x2*)(dkp_row + d) = bf16x2(bf16(dke[0]), bf16(dke[1]));\n"
      << "    *(device bf16x2*)(dvp_row + d) = bf16x2(bf16(dve[0]), bf16(dve[1]));\n"
      << "  }\n"
+     << "}\n";
+  return ss.str();
+}
+
+// Combined single-dispatch portable simdgroup_matrix QKVG backward writing dQKVG directly.
+std::string MakeSgDirectPack4Body(int D, bool use_bfloat, bool db_o_n2, bool batched) {
+  const int LD = D + 8;
+  std::ostringstream ss;
+  ss << "constexpr int LD_TOP = " << LD << ";\n"
+     << "threadgroup mat_t smem[" << kBgWarps << " * 32 * LD_TOP];\n"
+     << "threadgroup float ds_smem[" << (kBgWarps * 128) << "];\n";
+  if (!use_bfloat) {
+    ss << "threadgroup float gmax_smem[4];\n";
+  }
+  if (batched) {
+    ss << "const int T_top = QKVG_shape[0];\n";
+  }
+  if (db_o_n2) {
+    ss << "const int gz_dq = " << (batched ? "(T_top * int(SLABS))" : "int(SLABS)") << ";\n";
+  } else {
+    ss << "const int B_top = " << (batched ? "QKVG_shape[1]" : "QKVG_shape[0]") << ";\n"
+       << "const int nbg_top = (B_top + " << (kBgWarps - 1) << ") / " << kBgWarps << ";\n"
+       << "const int gz_dq = " << (batched ? "(T_top * nbg_top)" : "nbg_top") << ";\n";
+  }
+  ss << "const int tg_z_top = int(threadgroup_position_in_grid.z);\n"
+     << "if (tg_z_top < gz_dq) {\n"
+     << MakeSgBwdDqBody(D, /*qkvg=*/true, use_bfloat, db_o_n2, batched,
+                        /*direct_pack4=*/true, /*emit_smem_decl=*/false)
+     << "} else {\n"
+     << MakeSgBwdDkvBody(D, /*qkvg=*/true, use_bfloat, batched,
+                         /*direct_pack4=*/true, /*emit_smem_decl=*/false)
      << "}\n";
   return ss.str();
 }
@@ -1953,6 +2386,54 @@ if ((plane & 3) == 0 && idx4 + 4 <= plane) {
 }
 )MSL";
 
+const std::string kReduceBiasF32Batched = R"MSL(
+const long nslabs = long(dBslab_shape[1]);
+const long plane = long(dBslab_shape[2]) * long(dBslab_shape[3]) * long(dBslab_shape[4]);
+const long t = long(threadgroup_position_in_grid.y);
+const long idx4 = long(thread_position_in_grid.x) * 4;
+if (idx4 >= plane) return;
+const device float* src_t = dBslab + t * nslabs * plane;
+device bfloat16_t* dst_t = dBias + t * plane;
+if ((plane & 3) == 0 && idx4 + 4 <= plane) {
+  float4 acc = float4(0.0f);
+  for (long g = 0; g < nslabs; ++g) {
+    acc += *(const device float4*)(src_t + g * plane + idx4);
+  }
+  *(device vec<bfloat16_t, 4>*)(dst_t + idx4) =
+      vec<bfloat16_t, 4>(bfloat16_t(acc.x), bfloat16_t(acc.y), bfloat16_t(acc.z), bfloat16_t(acc.w));
+} else {
+  for (long i = idx4; i < plane && i < idx4 + 4; ++i) {
+    float acc = 0.0f;
+    for (long g = 0; g < nslabs; ++g) acc += src_t[g * plane + i];
+    dst_t[i] = bfloat16_t(acc);
+  }
+}
+)MSL";
+
+const std::string kReduceBiasBf16Batched = R"MSL(
+const long nbg = long(dBpart_shape[1]);
+const long plane = long(dBpart_shape[2]) * long(dBpart_shape[3]) * long(dBpart_shape[4]);
+const long t = long(threadgroup_position_in_grid.y);
+const long idx4 = long(thread_position_in_grid.x) * 4;
+if (idx4 >= plane) return;
+const device bfloat16_t* src_t = dBpart + t * nbg * plane;
+device bfloat16_t* dst_t = dBias + t * plane;
+if ((plane & 3) == 0 && idx4 + 4 <= plane) {
+  float4 acc = float4(0.0f);
+  for (long g = 0; g < nbg; ++g) {
+    const vec<bfloat16_t, 4> v = *(const device vec<bfloat16_t, 4>*)(src_t + g * plane + idx4);
+    acc += float4(float(v[0]), float(v[1]), float(v[2]), float(v[3]));
+  }
+  *(device vec<bfloat16_t, 4>*)(dst_t + idx4) =
+      vec<bfloat16_t, 4>(bfloat16_t(acc.x), bfloat16_t(acc.y), bfloat16_t(acc.z), bfloat16_t(acc.w));
+} else {
+  for (long i = idx4; i < plane && i < idx4 + 4; ++i) {
+    float acc = 0.0f; for (long g = 0; g < nbg; ++g) acc += float(src_t[g * plane + i]);
+    dst_t[i] = bfloat16_t(acc);
+  }
+}
+)MSL";
+
 const std::string kPack4Body = R"MSL(
 const uint M = uint(dQ_shape[0]), HD = uint(dQ_shape[1]);
 const uint HD4 = HD >> 2;
@@ -1987,6 +2468,20 @@ const mx::fast::CustomKernelFunction& GetDbBf16Kernel() {
   return *k;
 }
 
+const mx::fast::CustomKernelFunction& GetDbF32BatchedKernel() {
+  static auto* k = new mx::fast::CustomKernelFunction(
+      mx::fast::metal_kernel("fbc_flash_tri_bwd_db_f32_batched",
+                             {"dBslab"}, {"dBias"}, kReduceBiasF32Batched, "", true, false));
+  return *k;
+}
+
+const mx::fast::CustomKernelFunction& GetDbBf16BatchedKernel() {
+  static auto* k = new mx::fast::CustomKernelFunction(
+      mx::fast::metal_kernel("fbc_nax_flash_tri_bwd_db_bf16_batched",
+                             {"dBpart"}, {"dBias"}, kReduceBiasBf16Batched, "", true, false));
+  return *k;
+}
+
 const mx::fast::CustomKernelFunction& GetPack4Kernel() {
   static auto* k = new mx::fast::CustomKernelFunction(
       mx::fast::metal_kernel("fbc_nax_flash_pack4",
@@ -1994,22 +2489,29 @@ const mx::fast::CustomKernelFunction& GetPack4Kernel() {
   return *k;
 }
 
-const mx::fast::CustomKernelFunction& GetDrowKernel(int D, bool qkvg) {
-  auto build = [](int d, bool q) {
-    const std::string suf = (q ? "_qkvg_d" : "_d") + std::to_string(d);
+const mx::fast::CustomKernelFunction& GetDrowKernel(int D, bool qkvg, bool batched = false) {
+  auto build = [](int d, bool q, bool b) {
+    const std::string suf = (b ? "_batched" : "") + std::string(q ? "_qkvg_d" : "_d") + std::to_string(d);
     if (!q) {
       return new mx::fast::CustomKernelFunction(mx::fast::metal_kernel(
           "fbc_nax_flash_drow" + suf, {"G", "Y"}, {"D"},
-          MakeBwdDrowBody(d, false), "", true, false));
+          MakeBwdDrowBody(d, false, b), "", true, false));
     }
     return new mx::fast::CustomKernelFunction(mx::fast::metal_kernel(
         "fbc_nax_flash_drow" + suf, {"G_out", "Y_gated", "QKVG", "gb"},
-        {"D", "G_attn", "dGate"}, MakeBwdDrowBody(d, true), "", true, false));
+        {"D", "G_attn", "dGate"}, MakeBwdDrowBody(d, true, b), "", true, false));
   };
-  if (!qkvg && D == 32) { static auto* k = build(32, false); return *k; }
-  if (!qkvg && D == 16) { static auto* k = build(16, false); return *k; }
-  if (qkvg && D == 32)  { static auto* k = build(32, true);  return *k; }
-  if (qkvg && D == 16)  { static auto* k = build(16, true);  return *k; }
+  if (!batched) {
+    if (!qkvg && D == 32) { static auto* k = build(32, false, false); return *k; }
+    if (!qkvg && D == 16) { static auto* k = build(16, false, false); return *k; }
+    if (qkvg && D == 32)  { static auto* k = build(32, true, false);  return *k; }
+    if (qkvg && D == 16)  { static auto* k = build(16, true, false);  return *k; }
+  } else {
+    if (!qkvg && D == 32) { static auto* k = build(32, false, true); return *k; }
+    if (!qkvg && D == 16) { static auto* k = build(16, false, true); return *k; }
+    if (qkvg && D == 32)  { static auto* k = build(32, true, true);  return *k; }
+    if (qkvg && D == 16)  { static auto* k = build(16, true, true);  return *k; }
+  }
   throw std::invalid_argument("metaljax flash_tri_attn supports only head_dim in {16, 32}");
 }
 
@@ -2121,6 +2623,144 @@ const mx::fast::CustomKernelFunction& GetNaxDqOn2VariantKernel(
   return GetNaxKernels(D, qkvg).dq_on2;
 }
 
+NaxKernels* BuildNaxBatchedKernelSet(int D, bool qkvg) {
+  const std::string suf = "_batched" + std::string(qkvg ? "_qkvg_d" : "_d") + std::to_string(D);
+  auto* ks = new NaxKernels();
+  if (!qkvg) {
+    ks->fwd = mx::fast::metal_kernel(
+        "fbc_nax_flash_fwd" + suf, {"Q", "K", "V", "mask", "bias"}, {"Y", "L"},
+        MakeFwdBody(D, false, /*batched=*/true), kNaxHeader, true, false);
+    ks->dq_on2 = mx::fast::metal_kernel(
+        "fbc_nax_flash_dq_on2" + suf,
+        {"Q", "K", "V", "G", "L", "D", "mask", "bias"}, {"dQ", "dBslab"},
+        MakeBwdDqBody(D, false, /*db_o_n2=*/true, /*bg_warps=*/4, /*dbuf=*/false,
+                      /*batched=*/true),
+        kNaxHeader, true, false);
+    ks->dq_legacy = mx::fast::metal_kernel(
+        "fbc_nax_flash_dq" + suf,
+        {"Q", "K", "V", "G", "L", "D", "mask", "bias"}, {"dQ", "dBpart"},
+        MakeBwdDqBody(D, false, /*db_o_n2=*/false, /*bg_warps=*/4, /*dbuf=*/false,
+                      /*batched=*/true),
+        kNaxHeader, true, false);
+    ks->dkv = mx::fast::metal_kernel(
+        "fbc_nax_flash_dkv" + suf,
+        {"Q", "K", "V", "G", "L", "D", "mask", "biasT"}, {"dK", "dV"},
+        MakeBwdDkvBody(D, false, /*batched=*/true), kNaxHeader, true, false);
+  } else {
+    ks->fwd = mx::fast::metal_kernel(
+        "fbc_nax_flash_fwd" + suf, {"QKVG", "gb", "mask", "bias"}, {"Y", "L"},
+        MakeFwdBody(D, true, /*batched=*/true), kNaxHeader, true, false);
+    ks->dq_on2 = mx::fast::metal_kernel(
+        "fbc_nax_flash_dq_on2" + suf,
+        {"QKVG", "G", "L", "D", "mask", "bias"}, {"dQ", "dBslab"},
+        MakeBwdDqBody(D, true, /*db_o_n2=*/true, /*bg_warps=*/4, /*dbuf=*/false,
+                      /*batched=*/true),
+        kNaxHeader, true, false);
+    ks->dq_legacy = mx::fast::metal_kernel(
+        "fbc_nax_flash_dq" + suf,
+        {"QKVG", "G", "L", "D", "mask", "bias"}, {"dQ", "dBpart"},
+        MakeBwdDqBody(D, true, /*db_o_n2=*/false, /*bg_warps=*/4, /*dbuf=*/false,
+                      /*batched=*/true),
+        kNaxHeader, true, false);
+    ks->dkv = mx::fast::metal_kernel(
+        "fbc_nax_flash_dkv" + suf,
+        {"QKVG", "G", "L", "D", "mask", "biasT"}, {"dK", "dV"},
+        MakeBwdDkvBody(D, true, /*batched=*/true), kNaxHeader, true, false);
+  }
+  return ks;
+}
+
+const NaxKernels& GetNaxBatchedKernels(int D, bool qkvg) {
+  if (!qkvg && D == 32) { static NaxKernels* k = BuildNaxBatchedKernelSet(32, false); return *k; }
+  if (!qkvg && D == 16) { static NaxKernels* k = BuildNaxBatchedKernelSet(16, false); return *k; }
+  if (qkvg && D == 32)  { static NaxKernels* k = BuildNaxBatchedKernelSet(32, true);  return *k; }
+  if (qkvg && D == 16)  { static NaxKernels* k = BuildNaxBatchedKernelSet(16, true);  return *k; }
+  throw std::invalid_argument(
+      "metaljax flash_tri_attn supports only head_dim in {16, 32}, got " +
+      std::to_string(D));
+}
+
+const mx::fast::CustomKernelFunction& GetNaxFwdV3BatchedKernel(int D, bool qkvg) {
+  auto build = [](int d, bool q) {
+    const std::string suf = "_batched" + std::string(q ? "_qkvg_d" : "_d") + std::to_string(d);
+    if (!q) {
+      return new mx::fast::CustomKernelFunction(mx::fast::metal_kernel(
+          "fbc_nax_flash_fwd_v3" + suf, {"Q", "K", "V", "mask", "bias"}, {"Y", "L"},
+          MakeFwdV3Body(d, false, /*batched=*/true), kNaxHeader, true, false));
+    }
+    return new mx::fast::CustomKernelFunction(mx::fast::metal_kernel(
+        "fbc_nax_flash_fwd_v3" + suf, {"QKVG", "gb", "mask", "bias"}, {"Y", "L"},
+        MakeFwdV3Body(d, true, /*batched=*/true), kNaxHeader, true, false));
+  };
+  if (!qkvg && D == 32) { static auto* k = build(32, false); return *k; }
+  if (!qkvg && D == 16) { static auto* k = build(16, false); return *k; }
+  if (qkvg && D == 32)  { static auto* k = build(32, true);  return *k; }
+  if (qkvg && D == 16)  { static auto* k = build(16, true);  return *k; }
+  throw std::invalid_argument("metaljax flash_tri_attn supports only head_dim in {16, 32}");
+}
+
+const mx::fast::CustomKernelFunction& GetNaxDqOn2BatchedVariantKernel(
+    int D, bool qkvg, int bg_warps, bool dbuf) {
+  auto build = [](int d, bool q, int warps, bool use_dbuf) {
+    const std::string tag = (warps == 8) ? "_w8" : (use_dbuf ? "_dbuf" : "");
+    const std::string suf = "_batched" + std::string(q ? "_qkvg_d" : "_d") + std::to_string(d);
+    if (!q) {
+      return new mx::fast::CustomKernelFunction(mx::fast::metal_kernel(
+          "fbc_nax_flash_dq_on2" + tag + suf,
+          {"Q", "K", "V", "G", "L", "D", "mask", "bias"}, {"dQ", "dBslab"},
+          MakeBwdDqBody(d, false, /*db_o_n2=*/true, warps, use_dbuf, /*batched=*/true),
+          kNaxHeader, true, false));
+    }
+    return new mx::fast::CustomKernelFunction(mx::fast::metal_kernel(
+        "fbc_nax_flash_dq_on2" + tag + suf,
+        {"QKVG", "G", "L", "D", "mask", "bias"}, {"dQ", "dBslab"},
+        MakeBwdDqBody(d, true, /*db_o_n2=*/true, warps, use_dbuf, /*batched=*/true),
+        kNaxHeader, true, false));
+  };
+  if (bg_warps == 8) {
+    if (!qkvg && D == 32) { static auto* k = build(32, false, 8, false); return *k; }
+    if (!qkvg && D == 16) { static auto* k = build(16, false, 8, false); return *k; }
+    if (qkvg && D == 32)  { static auto* k = build(32, true, 8, false);  return *k; }
+    if (qkvg && D == 16)  { static auto* k = build(16, true, 8, false);  return *k; }
+  } else if (dbuf) {
+    if (!qkvg && D == 32) { static auto* k = build(32, false, 4, true); return *k; }
+    if (!qkvg && D == 16) { static auto* k = build(16, false, 4, true); return *k; }
+    if (qkvg && D == 32)  { static auto* k = build(32, true, 4, true);  return *k; }
+    if (qkvg && D == 16)  { static auto* k = build(16, true, 4, true);  return *k; }
+  }
+  return GetNaxBatchedKernels(D, qkvg).dq_on2;
+}
+
+const mx::fast::CustomKernelFunction& GetNaxDirectPack4Kernel(
+    int D, bool db_o_n2, int bg_warps, bool dbuf, bool batched) {
+  auto build = [](int d, bool on2, int warps, bool use_dbuf, bool b) {
+    const std::string tag = (on2 ? "_on2" : "_leg") +
+                            std::string(warps == 8 ? "_w8" : (use_dbuf ? "_dbuf" : "")) +
+                            (b ? "_batched" : "") + "_d" + std::to_string(d);
+    const std::string out_db = on2 ? "dBslab" : "dBpart";
+    return new mx::fast::CustomKernelFunction(mx::fast::metal_kernel(
+        "fbc_nax_flash_qkvg_dqkv_direct" + tag,
+        {"QKVG", "G", "L", "D", "mask", "bias", "biasT", "dGate"},
+        {"dQKVG", out_db},
+        MakeNaxDirectPack4Body(d, on2, warps, use_dbuf, b),
+        kNaxHeader, true, false));
+  };
+  const int v = (bg_warps == 8) ? 2 : (dbuf ? 1 : 0);
+  const int d_idx = (D == 32) ? 1 : ((D == 16) ? 0 : -1);
+  if (d_idx < 0) {
+    throw std::invalid_argument("metaljax flash_tri_attn supports only head_dim in {16, 32}");
+  }
+  static mx::fast::CustomKernelFunction* cache[2][2][3][2] = {};
+  const int on2_i = db_o_n2 ? 1 : 0;
+  const int b_i = batched ? 1 : 0;
+  const int vv = db_o_n2 ? v : 0;
+  static std::mutex mu;
+  std::lock_guard<std::mutex> lock(mu);
+  auto*& slot = cache[d_idx][on2_i][vv][b_i];
+  if (!slot) slot = build(D, db_o_n2, db_o_n2 ? bg_warps : kBgWarps, db_o_n2 && dbuf, batched);
+  return *slot;
+}
+
 struct SgKernels {
   mx::fast::CustomKernelFunction fwd, dq_on2, dq_legacy, dkv;
 };
@@ -2181,6 +2821,93 @@ const SgKernels& GetSgKernels(int D, bool qkvg, bool use_bfloat) {
   throw std::invalid_argument(
       "metaljax flash_tri_attn supports only head_dim in {16, 32}, got " +
       std::to_string(D));
+}
+
+SgKernels* BuildSgBatchedKernelSet(int D, bool qkvg, bool use_bfloat) {
+  const std::string hdr = MakeSgHeader(use_bfloat);
+  const std::string dt = use_bfloat ? "_bf16" : "_fp16";
+  const std::string suf = dt + "_batched" + (qkvg ? "_qkvg_d" : "_d") + std::to_string(D);
+  auto* ks = new SgKernels();
+  if (!qkvg) {
+    ks->fwd = mx::fast::metal_kernel(
+        "fbc_sg_flash_fwd" + suf, {"Q", "K", "V", "mask", "bias"}, {"Y", "L"},
+        MakeSgFwdBody(D, false, /*batched=*/true), hdr, true, false);
+    ks->dq_on2 = mx::fast::metal_kernel(
+        "fbc_sg_flash_dq_on2" + suf,
+        {"Q", "K", "V", "G", "L", "D", "mask", "bias"}, {"dQ", "dBslab"},
+        MakeSgBwdDqBody(D, false, use_bfloat, /*db_o_n2=*/true, /*batched=*/true),
+        hdr, true, false);
+    ks->dq_legacy = mx::fast::metal_kernel(
+        "fbc_sg_flash_dq" + suf,
+        {"Q", "K", "V", "G", "L", "D", "mask", "bias"}, {"dQ", "dBpart"},
+        MakeSgBwdDqBody(D, false, use_bfloat, /*db_o_n2=*/false, /*batched=*/true),
+        hdr, true, false);
+    ks->dkv = mx::fast::metal_kernel(
+        "fbc_sg_flash_dkv" + suf,
+        {"Q", "K", "V", "G", "L", "D", "mask", "biasT"}, {"dK", "dV"},
+        MakeSgBwdDkvBody(D, false, use_bfloat, /*batched=*/true), hdr, true, false);
+  } else {
+    ks->fwd = mx::fast::metal_kernel(
+        "fbc_sg_flash_fwd" + suf, {"QKVG", "gb", "mask", "bias"}, {"Y", "L"},
+        MakeSgFwdBody(D, true, /*batched=*/true), hdr, true, false);
+    ks->dq_on2 = mx::fast::metal_kernel(
+        "fbc_sg_flash_dq_on2" + suf,
+        {"QKVG", "G", "L", "D", "mask", "bias"}, {"dQ", "dBslab"},
+        MakeSgBwdDqBody(D, true, use_bfloat, /*db_o_n2=*/true, /*batched=*/true),
+        hdr, true, false);
+    ks->dq_legacy = mx::fast::metal_kernel(
+        "fbc_sg_flash_dq" + suf,
+        {"QKVG", "G", "L", "D", "mask", "bias"}, {"dQ", "dBpart"},
+        MakeSgBwdDqBody(D, true, use_bfloat, /*db_o_n2=*/false, /*batched=*/true),
+        hdr, true, false);
+    ks->dkv = mx::fast::metal_kernel(
+        "fbc_sg_flash_dkv" + suf,
+        {"QKVG", "G", "L", "D", "mask", "biasT"}, {"dK", "dV"},
+        MakeSgBwdDkvBody(D, true, use_bfloat, /*batched=*/true), hdr, true, false);
+  }
+  return ks;
+}
+
+const SgKernels& GetSgBatchedKernels(int D, bool qkvg, bool use_bfloat) {
+  if (use_bfloat) {
+    if (!qkvg && D == 32) { static SgKernels* k = BuildSgBatchedKernelSet(32, false, true); return *k; }
+    if (!qkvg && D == 16) { static SgKernels* k = BuildSgBatchedKernelSet(16, false, true); return *k; }
+    if (qkvg && D == 32)  { static SgKernels* k = BuildSgBatchedKernelSet(32, true, true);  return *k; }
+    if (qkvg && D == 16)  { static SgKernels* k = BuildSgBatchedKernelSet(16, true, true);  return *k; }
+  } else {
+    if (!qkvg && D == 32) { static SgKernels* k = BuildSgBatchedKernelSet(32, false, false); return *k; }
+    if (!qkvg && D == 16) { static SgKernels* k = BuildSgBatchedKernelSet(16, false, false); return *k; }
+    if (qkvg && D == 32)  { static SgKernels* k = BuildSgBatchedKernelSet(32, true, false);  return *k; }
+    if (qkvg && D == 16)  { static SgKernels* k = BuildSgBatchedKernelSet(16, true, false);  return *k; }
+  }
+  throw std::invalid_argument(
+      "metaljax flash_tri_attn supports only head_dim in {16, 32}, got " +
+      std::to_string(D));
+}
+
+const mx::fast::CustomKernelFunction& GetSgDirectPack4Kernel(
+    int D, bool use_bfloat, bool db_o_n2, bool batched) {
+  const int d_idx = (D == 32) ? 1 : ((D == 16) ? 0 : -1);
+  if (d_idx < 0) {
+    throw std::invalid_argument("metaljax flash_tri_attn supports only head_dim in {16, 32}");
+  }
+  static mx::fast::CustomKernelFunction* cache[2][2][2][2] = {};
+  static std::mutex mu;
+  std::lock_guard<std::mutex> lock(mu);
+  auto*& slot = cache[d_idx][use_bfloat ? 1 : 0][db_o_n2 ? 1 : 0][batched ? 1 : 0];
+  if (!slot) {
+    const std::string hdr = MakeSgHeader(use_bfloat);
+    const std::string tag = (use_bfloat ? "_bf16" : "_fp16") +
+                            std::string(db_o_n2 ? "_on2" : "_leg") +
+                            (batched ? "_batched" : "") + "_d" + std::to_string(D);
+    slot = new mx::fast::CustomKernelFunction(mx::fast::metal_kernel(
+        "fbc_sg_flash_qkvg_dqkv_direct" + tag,
+        {"QKVG", "G", "L", "D", "mask", "bias", "biasT", "dGate"},
+        {"dQKVG", db_o_n2 ? "dBslab" : "dBpart"},
+        MakeSgDirectPack4Body(D, use_bfloat, db_o_n2, batched),
+        hdr, true, false));
+  }
+  return *slot;
 }
 
 // ============================================================================
@@ -2326,6 +3053,60 @@ bool SimdgroupFlashAvailable() {
 bool FlashDbSlabEnabled() {
   return ResolveDbMode() == DbMode::kSlab;
 }
+
+bool FlashDirectPack4Enabled() {
+  return EnvFlagDefault("METALJAX_FLASH_DIRECT_PACK4", true);
+}
+
+namespace {
+
+mx::array NormalizeBatchedMask(const mx::array& mask, int T, int B, int N, const char* op) {
+  if (mask.ndim() == 4) {
+    if ((mask.shape(0) != 1 && mask.shape(0) != B) ||
+        mask.shape(1) != 1 || mask.shape(2) != 1 || mask.shape(3) != N) {
+      throw std::invalid_argument(std::string(op) + ": invalid 4D mask shape");
+    }
+    return mx::reshape(mask, {1, mask.shape(0), 1, 1, N});
+  }
+  if (mask.ndim() != 5 ||
+      (mask.shape(0) != 1 && mask.shape(0) != T) ||
+      (mask.shape(1) != 1 && mask.shape(1) != B) ||
+      mask.shape(2) != 1 || mask.shape(3) != 1 || mask.shape(4) != N) {
+    throw std::invalid_argument(std::string(op) + ": invalid 5D mask shape");
+  }
+  return mask;
+}
+
+mx::array NormalizeBatchedGb(const mx::array& gb, int T, int H, int D, const char* op) {
+  if (gb.ndim() == 2) {
+    if (gb.shape(0) != H || gb.shape(1) != D) {
+      throw std::invalid_argument(std::string(op) + ": invalid 2D gb shape");
+    }
+    return mx::reshape(gb, {1, H, D});
+  }
+  if (gb.ndim() != 3 ||
+      (gb.shape(0) != 1 && gb.shape(0) != T) ||
+      gb.shape(1) != H || gb.shape(2) != D) {
+    throw std::invalid_argument(std::string(op) + ": invalid 3D gb shape");
+  }
+  return gb;
+}
+
+void ValidateBatchedBias(const mx::array& bias, int T, int H, int N, const char* op) {
+  if (bias.ndim() != 4 ||
+      (bias.shape(0) != 1 && bias.shape(0) != T) ||
+      bias.shape(1) != H || bias.shape(2) != N || bias.shape(3) != N) {
+    throw std::invalid_argument(std::string(op) + ": invalid bias[Tb,H,N,N] shape");
+  }
+}
+
+void ValidateSameShape(const mx::array& a, const mx::array& b, const char* op, const char* label) {
+  if (a.shape() != b.shape()) {
+    throw std::invalid_argument(std::string(op) + ": " + label + " shape mismatch");
+  }
+}
+
+}  // namespace
 
 std::vector<mx::array> FlashTriAttnForward(const std::vector<mx::array>& xs) {
   const mx::Dtype q_dt = xs[0].dtype();
@@ -2566,7 +3347,7 @@ std::vector<mx::array> FlashTriAttnQkvgBackward(const std::vector<mx::array>& xs
   const int drow_tgs = (B * N * H + 7) / 8;
   const long plane4 = (long(H) * long(N) * long(N) + 3) / 4;
   const int red_grid = static_cast<int>(((plane4 + 255) / 256) * 256);
-  const int pack_grid = ((M * (HD / 4) + 255) / 256) * 256;
+  const bool direct_pack4 = FlashDirectPack4Enabled();
 
   auto dg = GetDrowKernel(D, /*qkvg=*/true)(
       {G_out, Y_gated, QKVG, gb},
@@ -2576,6 +3357,54 @@ std::vector<mx::array> FlashTriAttnQkvgBackward(const std::vector<mx::array>& xs
       {}, std::nullopt, false, {});
   auto biasT = mx::contiguous(mx::swapaxes(bias, -1, -2));
 
+  const auto& db_k = db_o_n2 ? GetDbF32Kernel() : GetDbBf16Kernel();
+  const bool db_tiny = (long(H) * long(N) * long(N) < 8);
+  if (direct_pack4) {
+    std::vector<mx::array> combined;
+    if (use_nax) {
+      const int nq16 = (N + 15) / 16;
+      const int nslabs = db_o_n2 ? ResolveDbSlabs(nq16, H, nbg) : nbg;
+      const int gz_dq = nslabs;
+      const int gz_dkv = nbg;
+      const auto& ck = GetNaxDirectPack4Kernel(
+          D, db_o_n2, dq_warps, dq_dbuf, /*batched=*/false);
+      std::vector<std::pair<std::string, mx::fast::TemplateArg>> tpl;
+      if (db_o_n2) tpl.push_back({"SLABS", nslabs});
+      combined = ck({QKVG, dg[1], L, dg[0], mask, bias, biasT, dg[2]},
+                    {{B, N, 4, H, D}, {nslabs, H, N, N}},
+                    {mx::bfloat16, db_o_n2 ? mx::float32 : mx::bfloat16},
+                    {nq16 * dq_warps * 32, H, gz_dq + gz_dkv},
+                    {dq_warps * 32, 1, 1},
+                    tpl, std::nullopt, false, {});
+    } else {
+      const int nq8 = (N + 7) / 8;
+      const int nk32 = (N + 31) / 32;
+      const int nslabs = db_o_n2 ? ResolveDbSlabs(nq8, H, nbg) : nbg;
+      const int gz_dq = nslabs;
+      const int gz_dkv = (B * nk32 + nq8 - 1) / nq8;
+      const auto& ck = GetSgDirectPack4Kernel(
+          D, SimdgroupBfloatAvailable(), db_o_n2, /*batched=*/false);
+      std::vector<std::pair<std::string, mx::fast::TemplateArg>> tpl;
+      if (db_o_n2) tpl.push_back({"SLABS", nslabs});
+      combined = ck({QKVG, dg[1], L, dg[0], mask, bias, biasT, dg[2]},
+                    {{B, N, 4, H, D}, {nslabs, H, N, N}},
+                    {mx::bfloat16, db_o_n2 ? mx::float32 : mx::bfloat16},
+                    {nq8 * 128, H, gz_dq + gz_dkv}, {128, 1, 1},
+                    tpl, std::nullopt, false, {});
+    }
+    auto dBias =
+        db_tiny
+            ? mx::astype(
+                  mx::sum(db_o_n2 ? combined[1] : mx::astype(combined[1], mx::float32),
+                          0),
+                  mx::bfloat16)
+            : db_k({combined[1]}, {{H, N, N}}, {mx::bfloat16},
+                   {red_grid, 1, 1}, {256, 1, 1},
+                   {}, std::nullopt, false, {})[0];
+    return {CastIfNeeded(combined[0], q_dt), CastIfNeeded(dBias, bias_dt)};
+  }
+
+  const int pack_grid = ((M * (HD / 4) + 255) / 256) * 256;
   std::vector<mx::array> dq_db, dkv;
   if (use_nax) {
     const auto& k = GetNaxKernels(D, /*qkvg=*/true);
@@ -2626,8 +3455,6 @@ std::vector<mx::array> FlashTriAttnQkvgBackward(const std::vector<mx::array>& xs
                 {}, std::nullopt, false, {});
   }
 
-  const auto& db_k = db_o_n2 ? GetDbF32Kernel() : GetDbBf16Kernel();
-  const bool db_tiny = (long(H) * long(N) * long(N) < 8);
   auto dBias =
       db_tiny
           ? mx::astype(
@@ -2644,6 +3471,467 @@ std::vector<mx::array> FlashTriAttnQkvgBackward(const std::vector<mx::array>& xs
       {pack_grid, 1, 1}, {256, 1, 1},
       {}, std::nullopt, false, {})[0];
   return {CastIfNeeded(mx::reshape(dQKVG_flat, {B, N, 4, H, D}), q_dt),
+          CastIfNeeded(dBias, bias_dt)};
+}
+
+std::vector<mx::array> FlashTriAttnBatchedForward(const std::vector<mx::array>& xs) {
+  if (xs.size() != 5) {
+    throw std::invalid_argument("FlashTriAttnBatchedForward: expected 5 inputs");
+  }
+  if (xs[0].ndim() != 5) {
+    throw std::invalid_argument("FlashTriAttnBatchedForward: Q must be 5D [T,B,N,H,D]");
+  }
+  const int T = xs[0].shape(0), B = xs[0].shape(1), N = xs[0].shape(2);
+  const int H = xs[0].shape(3), D = xs[0].shape(4);
+  ValidateSameShape(xs[1], xs[0], "FlashTriAttnBatchedForward", "K");
+  ValidateSameShape(xs[2], xs[0], "FlashTriAttnBatchedForward", "V");
+  mx::array mask_in = NormalizeBatchedMask(xs[3], T, B, N, "FlashTriAttnBatchedForward");
+  ValidateBatchedBias(xs[4], T, H, N, "FlashTriAttnBatchedForward");
+  if (T == 1) {
+    auto outs = FlashTriAttnForward({
+        mx::reshape(xs[0], {B, N, H, D}),
+        mx::reshape(xs[1], {B, N, H, D}),
+        mx::reshape(xs[2], {B, N, H, D}),
+        mx::reshape(mask_in, {mask_in.shape(1), 1, 1, N}),
+        mx::reshape(xs[4], {H, N, N}),
+    });
+    return {mx::reshape(outs[0], {1, B, N, H, D}),
+            mx::reshape(outs[1], {1, B, H, N, 2})};
+  }
+  const mx::Dtype q_dt = xs[0].dtype();
+  mx::array Q = AsContigBf16(xs[0]);
+  mx::array K = AsContigBf16(xs[1]);
+  mx::array V = AsContigBf16(xs[2]);
+  mx::array mask = AsContigBf16(mask_in);
+  mx::array bias = AsContigBf16(xs[4]);
+  const bool use_nax = SelectFlashBackend(D, "FlashTriAttnBatchedForward") &&
+                       mask.size() >= 8 && bias.size() >= 8;
+  if (T == 0 || B == 0 || N == 0 || H == 0) {
+    return {mx::zeros({T, B, N, H, D}, q_dt), mx::zeros({T, B, H, N, 2}, mx::float32)};
+  }
+  const int tb_total = T * B;
+  std::vector<mx::array> outs;
+  if (use_nax) {
+    const NaxTileVariant tv = ResolveNaxTileVariant();
+    if (UseV3Fwd(tv, N)) {
+      const auto& kf = GetNaxFwdV3BatchedKernel(D, /*qkvg=*/false);
+      const int BQ = 32 * kFwdWarps;
+      const int nblocks = (N + BQ - 1) / BQ;
+      outs = kf({Q, K, V, mask, bias}, {{T, B, N, H, D}, {T, B, H, N, 2}},
+                {mx::bfloat16, mx::float32},
+                {nblocks * kFwdWarps * 32, H, tb_total}, {kFwdWarps * 32, 1, 1},
+                {}, std::nullopt, false, {});
+    } else {
+      const auto& k = GetNaxBatchedKernels(D, /*qkvg=*/false);
+      const int BQ = 16 * kFwdWarps;
+      const int nblocks = (N + BQ - 1) / BQ;
+      outs = k.fwd({Q, K, V, mask, bias}, {{T, B, N, H, D}, {T, B, H, N, 2}},
+                   {mx::bfloat16, mx::float32},
+                   {nblocks * kFwdWarps * 32, H, tb_total}, {kFwdWarps * 32, 1, 1},
+                   {}, std::nullopt, false, {});
+    }
+  } else {
+    const auto& k = GetSgBatchedKernels(D, /*qkvg=*/false, SimdgroupBfloatAvailable());
+    const int nblocks = (N + 31) / 32;
+    outs = k.fwd({Q, K, V, mask, bias}, {{T, B, N, H, D}, {T, B, H, N, 2}},
+                 {mx::bfloat16, mx::float32},
+                 {nblocks * 128, H, tb_total}, {128, 1, 1},
+                 {}, std::nullopt, false, {});
+  }
+  outs[0] = CastIfNeeded(outs[0], q_dt);
+  return outs;
+}
+
+std::vector<mx::array> FlashTriAttnBatchedBackward(const std::vector<mx::array>& xs) {
+  // xs: Q, K, V, Y, L[T,B,H,N,2], G, mask, bias
+  if (xs.size() != 8) {
+    throw std::invalid_argument("FlashTriAttnBatchedBackward: expected 8 inputs");
+  }
+  if (xs[0].ndim() != 5 || xs[4].ndim() != 5 || xs[4].shape(4) != 2) {
+    throw std::invalid_argument("FlashTriAttnBatchedBackward: invalid Q or L[T,B,H,N,2] shape");
+  }
+  const int T = xs[0].shape(0), B = xs[0].shape(1), N = xs[0].shape(2);
+  const int H = xs[0].shape(3), D = xs[0].shape(4);
+  ValidateSameShape(xs[1], xs[0], "FlashTriAttnBatchedBackward", "K");
+  ValidateSameShape(xs[2], xs[0], "FlashTriAttnBatchedBackward", "V");
+  ValidateSameShape(xs[3], xs[0], "FlashTriAttnBatchedBackward", "Y");
+  ValidateSameShape(xs[5], xs[0], "FlashTriAttnBatchedBackward", "G");
+  if (xs[4].shape(0) != T || xs[4].shape(1) != B || xs[4].shape(2) != H || xs[4].shape(3) != N) {
+    throw std::invalid_argument("FlashTriAttnBatchedBackward: L shape mismatch");
+  }
+  mx::array mask_in = NormalizeBatchedMask(xs[6], T, B, N, "FlashTriAttnBatchedBackward");
+  ValidateBatchedBias(xs[7], T, H, N, "FlashTriAttnBatchedBackward");
+  if (T == 1) {
+    auto outs = FlashTriAttnBackward({
+        mx::reshape(xs[0], {B, N, H, D}),
+        mx::reshape(xs[1], {B, N, H, D}),
+        mx::reshape(xs[2], {B, N, H, D}),
+        mx::reshape(xs[3], {B, N, H, D}),
+        mx::reshape(xs[4], {B, H, N, 2}),
+        mx::reshape(xs[5], {B, N, H, D}),
+        mx::reshape(mask_in, {mask_in.shape(1), 1, 1, N}),
+        mx::reshape(xs[7], {H, N, N}),
+    });
+    return {mx::reshape(outs[0], {1, B, N, H, D}),
+            mx::reshape(outs[1], {1, B, N, H, D}),
+            mx::reshape(outs[2], {1, B, N, H, D}),
+            mx::reshape(outs[3], {1, H, N, N})};
+  }
+  const mx::Dtype q_dt = xs[0].dtype();
+  const mx::Dtype k_dt = xs[1].dtype();
+  const mx::Dtype v_dt = xs[2].dtype();
+  const mx::Dtype bias_dt = xs[7].dtype();
+  mx::array Q = AsContigBf16(xs[0]);
+  mx::array K = AsContigBf16(xs[1]);
+  mx::array V = AsContigBf16(xs[2]);
+  mx::array Y = AsContigBf16(xs[3]);
+  mx::array L = AsContigF32(xs[4]);
+  mx::array G = AsContigBf16(xs[5]);
+  mx::array mask = AsContigBf16(mask_in);
+  mx::array bias = AsContigBf16(xs[7]);
+  const bool use_nax = SelectFlashBackend(D, "FlashTriAttnBatchedBackward") &&
+                       mask.size() >= 8 && bias.size() >= 8 &&
+                       long(T) * long(B) * long(H) * long(N) >= 8;
+  if (T == 0 || B == 0 || N == 0 || H == 0) {
+    return {mx::zeros({T, B, N, H, D}, q_dt),
+            mx::zeros({T, B, N, H, D}, k_dt),
+            mx::zeros({T, B, N, H, D}, v_dt),
+            mx::zeros({T, H, N, N}, bias_dt)};
+  }
+  const DbMode db_mode = ResolveDbMode();
+  const bool db_o_n2 = (db_mode == DbMode::kSlab);
+  const NaxTileVariant tv = ResolveNaxTileVariant();
+  const int dq_warps = use_nax ? NaxDqWarps(tv, db_mode) : kBgWarps;
+  const bool dq_dbuf = use_nax ? NaxDqDbuf(tv, db_mode) : false;
+  const int nbg = (B + dq_warps - 1) / dq_warps;
+  const int tb_total = T * B;
+  const long drow_tgs = (long(tb_total) * long(N) * long(H) + 7) / 8;
+  const long plane4 = (long(H) * long(N) * long(N) + 3) / 4;
+  const int red_grid = static_cast<int>(((plane4 + 255) / 256) * 256);
+
+  auto Drow = GetDrowKernel(D, /*qkvg=*/false, /*batched=*/true)(
+      {G, Y}, {{T, B, H, N}}, {mx::float32},
+      {static_cast<int>(drow_tgs * 256), 1, 1}, {256, 1, 1},
+      {}, std::nullopt, false, {})[0];
+  auto biasT = mx::contiguous(mx::swapaxes(bias, -1, -2));
+
+  std::vector<mx::array> dq_db, dkv;
+  if (use_nax) {
+    const auto& k = GetNaxBatchedKernels(D, /*qkvg=*/false);
+    const int nblocks = (N + 16 * kDkvWarps - 1) / (16 * kDkvWarps);
+    const int nq16 = (N + 15) / 16;
+    if (db_o_n2) {
+      const int nslabs = ResolveDbSlabs(nq16, H, nbg, T);
+      const auto& dq_k = GetNaxDqOn2BatchedVariantKernel(D, /*qkvg=*/false, dq_warps, dq_dbuf);
+      dq_db = dq_k({Q, K, V, G, L, Drow, mask, bias},
+                   {{T, B, N, H, D}, {T, nslabs, H, N, N}},
+                   {mx::bfloat16, mx::float32},
+                   {nq16 * dq_warps * 32, H, T * nslabs}, {dq_warps * 32, 1, 1},
+                   {{"SLABS", nslabs}}, std::nullopt, false, {});
+    } else {
+      dq_db = k.dq_legacy({Q, K, V, G, L, Drow, mask, bias},
+                          {{T, B, N, H, D}, {T, nbg, H, N, N}},
+                          {mx::bfloat16, mx::bfloat16},
+                          {nq16 * kBgWarps * 32, H, T * nbg}, {kBgWarps * 32, 1, 1},
+                          {}, std::nullopt, false, {});
+    }
+    dkv = k.dkv({Q, K, V, G, L, Drow, mask, biasT},
+                {{T, B, N, H, D}, {T, B, N, H, D}},
+                {mx::bfloat16, mx::bfloat16},
+                {nblocks * kDkvWarps * 32, H, tb_total}, {kDkvWarps * 32, 1, 1},
+                {}, std::nullopt, false, {});
+  } else {
+    const auto& k = GetSgBatchedKernels(D, /*qkvg=*/false, SimdgroupBfloatAvailable());
+    const int nq8 = (N + 7) / 8;
+    const int nk32 = (N + 31) / 32;
+    if (db_o_n2) {
+      const int nslabs = ResolveDbSlabs(nq8, H, nbg, T);
+      dq_db = k.dq_on2({Q, K, V, G, L, Drow, mask, bias},
+                       {{T, B, N, H, D}, {T, nslabs, H, N, N}},
+                       {mx::bfloat16, mx::float32},
+                       {nq8 * 128, H, T * nslabs}, {128, 1, 1},
+                       {{"SLABS", nslabs}}, std::nullopt, false, {});
+    } else {
+      dq_db = k.dq_legacy({Q, K, V, G, L, Drow, mask, bias},
+                          {{T, B, N, H, D}, {T, nbg, H, N, N}},
+                          {mx::bfloat16, mx::bfloat16},
+                          {nq8 * 128, H, T * nbg}, {128, 1, 1},
+                          {}, std::nullopt, false, {});
+    }
+    dkv = k.dkv({Q, K, V, G, L, Drow, mask, biasT},
+                {{T, B, N, H, D}, {T, B, N, H, D}},
+                {mx::bfloat16, mx::bfloat16},
+                {nk32 * 128, H, tb_total}, {128, 1, 1},
+                {}, std::nullopt, false, {});
+  }
+
+  const auto& db_k = db_o_n2 ? GetDbF32BatchedKernel() : GetDbBf16BatchedKernel();
+  const bool db_tiny = (long(H) * long(N) * long(N) < 8);
+  auto dBias =
+      db_tiny
+          ? mx::astype(
+                mx::sum(db_o_n2 ? dq_db[1] : mx::astype(dq_db[1], mx::float32),
+                        1),
+                mx::bfloat16)
+          : db_k({dq_db[1]}, {{T, H, N, N}}, {mx::bfloat16},
+                 {red_grid, T, 1}, {256, 1, 1},
+                 {}, std::nullopt, false, {})[0];
+  return {CastIfNeeded(dq_db[0], q_dt),
+          CastIfNeeded(dkv[0], k_dt),
+          CastIfNeeded(dkv[1], v_dt),
+          CastIfNeeded(dBias, bias_dt)};
+}
+
+std::vector<mx::array> FlashTriAttnQkvgBatchedForward(const std::vector<mx::array>& xs) {
+  // xs: QKVG[T,B,N,4,H,D], gb[Tg,H,D] (or [H,D]), mask[Tm,Bm,1,1,N] (or [Bm,1,1,N]), bias[Tb,H,N,N]
+  if (xs.size() != 4) {
+    throw std::invalid_argument("FlashTriAttnQkvgBatchedForward: expected 4 inputs");
+  }
+  if (xs[0].ndim() != 6 || xs[0].shape(3) != 4) {
+    throw std::invalid_argument("FlashTriAttnQkvgBatchedForward: QKVG must be [T,B,N,4,H,D]");
+  }
+  const int T = xs[0].shape(0), B = xs[0].shape(1), N = xs[0].shape(2);
+  const int H = xs[0].shape(4), D = xs[0].shape(5);
+  mx::array gb_in = NormalizeBatchedGb(xs[1], T, H, D, "FlashTriAttnQkvgBatchedForward");
+  mx::array mask_in = NormalizeBatchedMask(xs[2], T, B, N, "FlashTriAttnQkvgBatchedForward");
+  ValidateBatchedBias(xs[3], T, H, N, "FlashTriAttnQkvgBatchedForward");
+  if (T == 1) {
+    auto outs = FlashTriAttnQkvgForward({
+        mx::reshape(xs[0], {B, N, 4, H, D}),
+        mx::reshape(gb_in, {H, D}),
+        mx::reshape(mask_in, {mask_in.shape(1), 1, 1, N}),
+        mx::reshape(xs[3], {H, N, N}),
+    });
+    return {mx::reshape(outs[0], {1, B, N, H, D}),
+            mx::reshape(outs[1], {1, B, H, N, 2})};
+  }
+  const mx::Dtype q_dt = xs[0].dtype();
+  mx::array QKVG = AsContigBf16(xs[0]);
+  mx::array gb = AsContigBf16(gb_in);
+  mx::array mask = AsContigBf16(mask_in);
+  mx::array bias = AsContigBf16(xs[3]);
+  const bool use_nax = SelectFlashBackend(D, "FlashTriAttnQkvgBatchedForward") &&
+                       mask.size() >= 8 && bias.size() >= 8;
+  if (T == 0 || B == 0 || N == 0 || H == 0) {
+    return {mx::zeros({T, B, N, H, D}, q_dt), mx::zeros({T, B, H, N, 2}, mx::float32)};
+  }
+  const int tb_total = T * B;
+  std::vector<mx::array> outs;
+  if (use_nax) {
+    const NaxTileVariant tv = ResolveNaxTileVariant();
+    if (UseV3Fwd(tv, N)) {
+      const auto& kf = GetNaxFwdV3BatchedKernel(D, /*qkvg=*/true);
+      const int BQ = 32 * kFwdWarps;
+      const int nblocks = (N + BQ - 1) / BQ;
+      outs = kf({QKVG, gb, mask, bias}, {{T, B, N, H, D}, {T, B, H, N, 2}},
+                {mx::bfloat16, mx::float32},
+                {nblocks * kFwdWarps * 32, H, tb_total}, {kFwdWarps * 32, 1, 1},
+                {}, std::nullopt, false, {});
+    } else {
+      const auto& k = GetNaxBatchedKernels(D, /*qkvg=*/true);
+      const int BQ = 16 * kFwdWarps;
+      const int nblocks = (N + BQ - 1) / BQ;
+      outs = k.fwd({QKVG, gb, mask, bias}, {{T, B, N, H, D}, {T, B, H, N, 2}},
+                   {mx::bfloat16, mx::float32},
+                   {nblocks * kFwdWarps * 32, H, tb_total}, {kFwdWarps * 32, 1, 1},
+                   {}, std::nullopt, false, {});
+    }
+  } else {
+    const auto& k = GetSgBatchedKernels(D, /*qkvg=*/true, SimdgroupBfloatAvailable());
+    const int nblocks = (N + 31) / 32;
+    outs = k.fwd({QKVG, gb, mask, bias}, {{T, B, N, H, D}, {T, B, H, N, 2}},
+                 {mx::bfloat16, mx::float32},
+                 {nblocks * 128, H, tb_total}, {128, 1, 1},
+                 {}, std::nullopt, false, {});
+  }
+  outs[0] = CastIfNeeded(outs[0], q_dt);
+  return outs;
+}
+
+std::vector<mx::array> FlashTriAttnQkvgBatchedBackward(const std::vector<mx::array>& xs) {
+  // xs: QKVG, gb, Y_gated, L[T,B,H,N,2], G_out, mask, bias
+  if (xs.size() != 7) {
+    throw std::invalid_argument("FlashTriAttnQkvgBatchedBackward: expected 7 inputs");
+  }
+  if (xs[0].ndim() != 6 || xs[0].shape(3) != 4 || xs[3].ndim() != 5 || xs[3].shape(4) != 2) {
+    throw std::invalid_argument(
+        "FlashTriAttnQkvgBatchedBackward: invalid QKVG or L[T,B,H,N,2] shape");
+  }
+  const int T = xs[0].shape(0), B = xs[0].shape(1), N = xs[0].shape(2);
+  const int H = xs[0].shape(4), D = xs[0].shape(5);
+  mx::array gb_in = NormalizeBatchedGb(xs[1], T, H, D, "FlashTriAttnQkvgBatchedBackward");
+  const mx::Shape y_shape{T, B, N, H, D};
+  if (xs[2].shape() != y_shape || xs[4].shape() != y_shape) {
+    throw std::invalid_argument("FlashTriAttnQkvgBatchedBackward: Y_gated or G_out shape mismatch");
+  }
+  if (xs[3].shape(0) != T || xs[3].shape(1) != B || xs[3].shape(2) != H || xs[3].shape(3) != N) {
+    throw std::invalid_argument("FlashTriAttnQkvgBatchedBackward: L shape mismatch");
+  }
+  mx::array mask_in = NormalizeBatchedMask(xs[5], T, B, N, "FlashTriAttnQkvgBatchedBackward");
+  ValidateBatchedBias(xs[6], T, H, N, "FlashTriAttnQkvgBatchedBackward");
+  if (T == 1) {
+    auto outs = FlashTriAttnQkvgBackward({
+        mx::reshape(xs[0], {B, N, 4, H, D}),
+        mx::reshape(gb_in, {H, D}),
+        mx::reshape(xs[2], {B, N, H, D}),
+        mx::reshape(xs[3], {B, H, N, 2}),
+        mx::reshape(xs[4], {B, N, H, D}),
+        mx::reshape(mask_in, {mask_in.shape(1), 1, 1, N}),
+        mx::reshape(xs[6], {H, N, N}),
+    });
+    return {mx::reshape(outs[0], {1, B, N, 4, H, D}),
+            mx::reshape(outs[1], {1, H, N, N})};
+  }
+  const mx::Dtype q_dt = xs[0].dtype();
+  const mx::Dtype bias_dt = xs[6].dtype();
+  mx::array QKVG = AsContigBf16(xs[0]);
+  mx::array gb = AsContigBf16(gb_in);
+  mx::array Y_gated = AsContigBf16(xs[2]);
+  mx::array L = AsContigF32(xs[3]);
+  mx::array G_out = AsContigBf16(xs[4]);
+  mx::array mask = AsContigBf16(mask_in);
+  mx::array bias = AsContigBf16(xs[6]);
+  const bool use_nax = SelectFlashBackend(D, "FlashTriAttnQkvgBatchedBackward") &&
+                       mask.size() >= 8 && bias.size() >= 8 &&
+                       long(T) * long(B) * long(H) * long(N) >= 8;
+  if (T == 0 || B == 0 || N == 0 || H == 0) {
+    return {mx::zeros({T, B, N, 4, H, D}, q_dt), mx::zeros({T, H, N, N}, bias_dt)};
+  }
+  const int tb_total = T * B;
+  const int M = tb_total * N, HD = H * D;
+  const DbMode db_mode = ResolveDbMode();
+  const bool db_o_n2 = (db_mode == DbMode::kSlab);
+  const NaxTileVariant tv = ResolveNaxTileVariant();
+  const int dq_warps = use_nax ? NaxDqWarps(tv, db_mode) : kBgWarps;
+  const bool dq_dbuf = use_nax ? NaxDqDbuf(tv, db_mode) : false;
+  const int nbg = (B + dq_warps - 1) / dq_warps;
+  const long drow_tgs = (long(tb_total) * long(N) * long(H) + 7) / 8;
+  const long plane4 = (long(H) * long(N) * long(N) + 3) / 4;
+  const int red_grid = static_cast<int>(((plane4 + 255) / 256) * 256);
+  const bool direct_pack4 = FlashDirectPack4Enabled();
+
+  auto dg = GetDrowKernel(D, /*qkvg=*/true, /*batched=*/true)(
+      {G_out, Y_gated, QKVG, gb},
+      {{T, B, H, N}, {T, B, N, H, D}, {T, B, N, H, D}},
+      {mx::float32, mx::bfloat16, mx::bfloat16},
+      {static_cast<int>(drow_tgs * 256), 1, 1}, {256, 1, 1},
+      {}, std::nullopt, false, {});
+  auto biasT = mx::contiguous(mx::swapaxes(bias, -1, -2));
+
+  const auto& db_k = db_o_n2 ? GetDbF32BatchedKernel() : GetDbBf16BatchedKernel();
+  const bool db_tiny = (long(H) * long(N) * long(N) < 8);
+  if (direct_pack4) {
+    std::vector<mx::array> combined;
+    if (use_nax) {
+      const int nq16 = (N + 15) / 16;
+      const int nslabs = db_o_n2 ? ResolveDbSlabs(nq16, H, nbg, T) : nbg;
+      const int gz_dq = T * nslabs;
+      const int gz_dkv = (tb_total + dq_warps - 1) / dq_warps;
+      const auto& ck = GetNaxDirectPack4Kernel(
+          D, db_o_n2, dq_warps, dq_dbuf, /*batched=*/true);
+      std::vector<std::pair<std::string, mx::fast::TemplateArg>> tpl;
+      if (db_o_n2) tpl.push_back({"SLABS", nslabs});
+      combined = ck({QKVG, dg[1], L, dg[0], mask, bias, biasT, dg[2]},
+                    {{T, B, N, 4, H, D}, {T, nslabs, H, N, N}},
+                    {mx::bfloat16, db_o_n2 ? mx::float32 : mx::bfloat16},
+                    {nq16 * dq_warps * 32, H, gz_dq + gz_dkv},
+                    {dq_warps * 32, 1, 1},
+                    tpl, std::nullopt, false, {});
+    } else {
+      const int nq8 = (N + 7) / 8;
+      const int nk32 = (N + 31) / 32;
+      const int nslabs = db_o_n2 ? ResolveDbSlabs(nq8, H, nbg, T) : nbg;
+      const int gz_dq = T * nslabs;
+      const int gz_dkv = (tb_total * nk32 + nq8 - 1) / nq8;
+      const auto& ck = GetSgDirectPack4Kernel(
+          D, SimdgroupBfloatAvailable(), db_o_n2, /*batched=*/true);
+      std::vector<std::pair<std::string, mx::fast::TemplateArg>> tpl;
+      if (db_o_n2) tpl.push_back({"SLABS", nslabs});
+      combined = ck({QKVG, dg[1], L, dg[0], mask, bias, biasT, dg[2]},
+                    {{T, B, N, 4, H, D}, {T, nslabs, H, N, N}},
+                    {mx::bfloat16, db_o_n2 ? mx::float32 : mx::bfloat16},
+                    {nq8 * 128, H, gz_dq + gz_dkv}, {128, 1, 1},
+                    tpl, std::nullopt, false, {});
+    }
+    auto dBias =
+        db_tiny
+            ? mx::astype(
+                  mx::sum(db_o_n2 ? combined[1] : mx::astype(combined[1], mx::float32),
+                          1),
+                  mx::bfloat16)
+            : db_k({combined[1]}, {{T, H, N, N}}, {mx::bfloat16},
+                   {red_grid, T, 1}, {256, 1, 1},
+                   {}, std::nullopt, false, {})[0];
+    return {CastIfNeeded(combined[0], q_dt), CastIfNeeded(dBias, bias_dt)};
+  }
+
+  const int pack_grid = ((M * (HD / 4) + 255) / 256) * 256;
+  std::vector<mx::array> dq_db, dkv;
+  if (use_nax) {
+    const auto& k = GetNaxBatchedKernels(D, /*qkvg=*/true);
+    const int nblocks = (N + 16 * kDkvWarps - 1) / (16 * kDkvWarps);
+    const int nq16 = (N + 15) / 16;
+    if (db_o_n2) {
+      const int nslabs = ResolveDbSlabs(nq16, H, nbg, T);
+      const auto& dq_k = GetNaxDqOn2BatchedVariantKernel(D, /*qkvg=*/true, dq_warps, dq_dbuf);
+      dq_db = dq_k({QKVG, dg[1], L, dg[0], mask, bias},
+                   {{T, B, N, H, D}, {T, nslabs, H, N, N}},
+                   {mx::bfloat16, mx::float32},
+                   {nq16 * dq_warps * 32, H, T * nslabs}, {dq_warps * 32, 1, 1},
+                   {{"SLABS", nslabs}}, std::nullopt, false, {});
+    } else {
+      dq_db = k.dq_legacy({QKVG, dg[1], L, dg[0], mask, bias},
+                          {{T, B, N, H, D}, {T, nbg, H, N, N}},
+                          {mx::bfloat16, mx::bfloat16},
+                          {nq16 * kBgWarps * 32, H, T * nbg}, {kBgWarps * 32, 1, 1},
+                          {}, std::nullopt, false, {});
+    }
+    dkv = k.dkv({QKVG, dg[1], L, dg[0], mask, biasT},
+                {{T, B, N, H, D}, {T, B, N, H, D}},
+                {mx::bfloat16, mx::bfloat16},
+                {nblocks * kDkvWarps * 32, H, tb_total}, {kDkvWarps * 32, 1, 1},
+                {}, std::nullopt, false, {});
+  } else {
+    const auto& k = GetSgBatchedKernels(D, /*qkvg=*/true, SimdgroupBfloatAvailable());
+    const int nq8 = (N + 7) / 8;
+    const int nk32 = (N + 31) / 32;
+    if (db_o_n2) {
+      const int nslabs = ResolveDbSlabs(nq8, H, nbg, T);
+      dq_db = k.dq_on2({QKVG, dg[1], L, dg[0], mask, bias},
+                       {{T, B, N, H, D}, {T, nslabs, H, N, N}},
+                       {mx::bfloat16, mx::float32},
+                       {nq8 * 128, H, T * nslabs}, {128, 1, 1},
+                       {{"SLABS", nslabs}}, std::nullopt, false, {});
+    } else {
+      dq_db = k.dq_legacy({QKVG, dg[1], L, dg[0], mask, bias},
+                          {{T, B, N, H, D}, {T, nbg, H, N, N}},
+                          {mx::bfloat16, mx::bfloat16},
+                          {nq8 * 128, H, T * nbg}, {128, 1, 1},
+                          {}, std::nullopt, false, {});
+    }
+    dkv = k.dkv({QKVG, dg[1], L, dg[0], mask, biasT},
+                {{T, B, N, H, D}, {T, B, N, H, D}},
+                {mx::bfloat16, mx::bfloat16},
+                {nk32 * 128, H, tb_total}, {128, 1, 1},
+                {}, std::nullopt, false, {});
+  }
+
+  auto dBias =
+      db_tiny
+          ? mx::astype(
+                mx::sum(db_o_n2 ? dq_db[1] : mx::astype(dq_db[1], mx::float32),
+                        1),
+                mx::bfloat16)
+          : db_k({dq_db[1]}, {{T, H, N, N}}, {mx::bfloat16},
+                 {red_grid, T, 1}, {256, 1, 1},
+                 {}, std::nullopt, false, {})[0];
+  auto dQKVG_flat = GetPack4Kernel()(
+      {mx::reshape(dq_db[0], {M, HD}), mx::reshape(dkv[0], {M, HD}),
+       mx::reshape(dkv[1], {M, HD}), mx::reshape(dg[2], {M, HD})},
+      {{M, 4 * HD}}, {mx::bfloat16},
+      {pack_grid, 1, 1}, {256, 1, 1},
+      {}, std::nullopt, false, {})[0];
+  return {CastIfNeeded(mx::reshape(dQKVG_flat, {T, B, N, 4, H, D}), q_dt),
           CastIfNeeded(dBias, bias_dt)};
 }
 
