@@ -23,8 +23,10 @@ bool FlashDbSlabEnabled();
 
 // Returns true when fused direct-pack4 QKVG backward (single combined dq+dkv
 // launch writing dQKVG[0/3] and dQKVG[1/2] directly, eliminating GetPack4Kernel)
-// is enabled (default ON; override via METALJAX_FLASH_DIRECT_PACK4=0|1).
+// is enabled. Explicit METALJAX_FLASH_DIRECT_PACK4=0|1 always overrides; unset /
+// auto enables it for N <= 320 (2-arg overload) or returns true (0-arg ABI helper).
 bool FlashDirectPack4Enabled();
+bool FlashDirectPack4Enabled(int N, int T);
 
 // Flash Triangle Attention (D == 16 or 32, BF16/FP16 Q/K/V/mask/bias; outputs
 // match declared input dtypes).

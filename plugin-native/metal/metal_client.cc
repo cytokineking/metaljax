@@ -511,7 +511,7 @@ __attribute__((visibility("default"))) uint32_t metaljax_fbc_kernels_abi() {
   if ((caps & 0x1u) && (caps & 0x4u) && (caps & 0x10u)) {
     caps |= kCapFbc7NativeBatchedFfi;
   }
-  if ((caps & 0x4u) && (caps & 0x10u) && metaljax::FlashDirectPack4Enabled()) {
+  if ((caps & 0x4u) && (caps & 0x10u)) {
     caps |= kCapFbc7SuperKernels;
   }
   return caps;

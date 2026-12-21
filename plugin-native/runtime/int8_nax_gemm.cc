@@ -16,7 +16,7 @@
 //       row-major W[N, K] -> dextents<int, 2>(K, N), slice(k0, n0)   (NT=true)
 //       row-major C[M, N] -> dextents<int, 2>(N, M), slice(n0, m0)
 //   - cooperative_tensor destination layout is kept Apple-defined via
-//     get_destination_cooperative_tensor + get_mask(i) + get_multidimensional_index(i)
+//     get_destination_cooperative_tensor + is_valid_element(i) + get_multidimensional_index(i)
 //     (ids[0] = local col n, ids[1] = local row m).
 //   - MLX fast::metal_kernel promotes buffers with size() < 8 to `constant`
 //     address space; tiny tensors (M < 8 || N < 8 || K < 8) route to scalar /
@@ -310,9 +310,9 @@ using bf16 = bfloat16_t;
 void EmitSliceA(std::ostringstream& ss, const char* var, bool interior, int bm, int bk, const char* k_expr) {
   if (interior) {
     if (bk == 0) {
-      ss << "  auto " << var << " = tA_all.static_slice<metal::dynamic_extent, " << bm << ">(" << k_expr << ", m0);\n";
+      ss << "  auto " << var << " = tA_all.slice<metal::dynamic_extent, " << bm << ">(" << k_expr << ", m0);\n";
     } else {
-      ss << "  auto " << var << " = tA_all.static_slice<" << bk << ", " << bm << ">(" << k_expr << ", m0);\n";
+      ss << "  auto " << var << " = tA_all.slice<" << bk << ", " << bm << ">(" << k_expr << ", m0);\n";
     }
   } else {
     ss << "  auto " << var << " = tA_all.slice(" << k_expr << ", m0);\n";
@@ -323,15 +323,15 @@ void EmitSliceB(std::ostringstream& ss, const char* var, bool interior, int bn, 
   if (interior) {
     if (trans_b) {
       if (bk == 0) {
-        ss << "  auto " << var << " = tB_all.static_slice<metal::dynamic_extent, " << bn << ">(" << k_expr << ", n0);\n";
+        ss << "  auto " << var << " = tB_all.slice<metal::dynamic_extent, " << bn << ">(" << k_expr << ", n0);\n";
       } else {
-        ss << "  auto " << var << " = tB_all.static_slice<" << bk << ", " << bn << ">(" << k_expr << ", n0);\n";
+        ss << "  auto " << var << " = tB_all.slice<" << bk << ", " << bn << ">(" << k_expr << ", n0);\n";
       }
     } else {
       if (bk == 0) {
-        ss << "  auto " << var << " = tB_all.static_slice<" << bn << ", metal::dynamic_extent>(n0, " << k_expr << ");\n";
+        ss << "  auto " << var << " = tB_all.slice<" << bn << ", metal::dynamic_extent>(n0, " << k_expr << ");\n";
       } else {
-        ss << "  auto " << var << " = tB_all.static_slice<" << bn << ", " << bk << ">(n0, " << k_expr << ");\n";
+        ss << "  auto " << var << " = tB_all.slice<" << bn << ", " << bk << ">(n0, " << k_expr << ");\n";
       }
     }
   } else {
@@ -353,23 +353,19 @@ void EmitGemmBranch(
   if (tp.bk == 0) {
     EmitSliceA(ss, "tA", interior, tp.bm, 0, "0");
     EmitSliceB(ss, "tB", interior, tp.bn, 0, trans_b, "0");
-    ss << "  auto cT = op.template get_destination_cooperative_tensor<\n"
-       << "      metal::remove_addrspace_t<decltype(tA)>,\n"
-       << "      metal::remove_addrspace_t<decltype(tB)>, int32_t>();\n"
-       << "  #pragma unroll full\n"
+    ss << "  auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), int32_t>();\n"
+       << "  #pragma unroll\n"
        << "  for (uint16_t i = 0; i < cT.get_capacity(); ++i) {\n"
-       << "    if (cT.get_mask(i)) cT[i] = 0;\n"
+       << "    if (cT.is_valid_element(i)) cT[i] = 0;\n"
        << "  }\n"
        << "  op.run(tA, tB, cT);\n";
   } else {
     EmitSliceA(ss, "tA0", interior, tp.bm, tp.bk, "0");
     EmitSliceB(ss, "tB0", interior, tp.bn, tp.bk, trans_b, "0");
-    ss << "  auto cT = op.template get_destination_cooperative_tensor<\n"
-       << "      metal::remove_addrspace_t<decltype(tA0)>,\n"
-       << "      metal::remove_addrspace_t<decltype(tB0)>, int32_t>();\n"
-       << "  #pragma unroll full\n"
+    ss << "  auto cT = op.get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), int32_t>();\n"
+       << "  #pragma unroll\n"
        << "  for (uint16_t i = 0; i < cT.get_capacity(); ++i) {\n"
-       << "    if (cT.get_mask(i)) cT[i] = 0;\n"
+       << "    if (cT.is_valid_element(i)) cT[i] = 0;\n"
        << "  }\n"
        << "  for (int k = 0; k < K; k += " << tp.bk << ") {\n";
     EmitSliceA(ss, "tA", interior, tp.bm, tp.bk, "k");
@@ -389,9 +385,9 @@ void EmitGemmBranch(
   }
   ss << "  }\n"
      << "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-     << "  #pragma unroll full\n"
+     << "  #pragma unroll\n"
      << "  for (uint16_t i = 0; i < cT.get_capacity(); ++i) {\n"
-     << "    if (cT.get_mask(i)) {\n"
+     << "    if (cT.is_valid_element(i)) {\n"
      << "      auto ids = cT.get_multidimensional_index(i);\n"
      << "      const int n_loc = int(ids[0]);\n"
      << "      const int m_loc = int(ids[1]);\n";
@@ -481,18 +477,16 @@ std::string MakeInt8NaxRawBody(const TileParams& tp, bool trans_b) {
   if (tp.bk == 0) {
     EmitSliceA(ss, "tA", true, tp.bm, 0, "0");
     EmitSliceB(ss, "tB", true, tp.bn, 0, trans_b, "0");
-    ss << "  auto tC = tC_all.static_slice<" << tp.bn << ", " << tp.bm << ">(n0, m0);\n"
+    ss << "  auto tC = tC_all.slice<" << tp.bn << ", " << tp.bm << ">(n0, m0);\n"
        << "  op.run(tA, tB, tC);\n";
   } else {
     EmitSliceA(ss, "tA0", true, tp.bm, tp.bk, "0");
     EmitSliceB(ss, "tB0", true, tp.bn, tp.bk, trans_b, "0");
-    ss << "  auto tC = tC_all.static_slice<" << tp.bn << ", " << tp.bm << ">(n0, m0);\n"
-       << "  auto cT = op.template get_destination_cooperative_tensor<\n"
-       << "      metal::remove_addrspace_t<decltype(tA0)>,\n"
-       << "      metal::remove_addrspace_t<decltype(tB0)>, int32_t>();\n"
-       << "  #pragma unroll full\n"
+    ss << "  auto tC = tC_all.slice<" << tp.bn << ", " << tp.bm << ">(n0, m0);\n"
+       << "  auto cT = op.get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), int32_t>();\n"
+       << "  #pragma unroll\n"
        << "  for (uint16_t i = 0; i < cT.get_capacity(); ++i) {\n"
-       << "    if (cT.get_mask(i)) cT[i] = 0;\n"
+       << "    if (cT.is_valid_element(i)) cT[i] = 0;\n"
        << "  }\n"
        << "  for (int k = 0; k < K; k += " << tp.bk << ") {\n";
     EmitSliceA(ss, "tA", true, tp.bm, tp.bk, "k");
@@ -511,12 +505,10 @@ std::string MakeInt8NaxRawBody(const TileParams& tp, bool trans_b) {
     EmitSliceA(ss, "tA0", false, tp.bm, tp.bk, "0");
     EmitSliceB(ss, "tB0", false, tp.bn, tp.bk, trans_b, "0");
     ss << "  auto tC = tC_all.slice(n0, m0);\n"
-       << "  auto cT = op.template get_destination_cooperative_tensor<\n"
-       << "      metal::remove_addrspace_t<decltype(tA0)>,\n"
-       << "      metal::remove_addrspace_t<decltype(tB0)>, int32_t>();\n"
-       << "  #pragma unroll full\n"
+       << "  auto cT = op.get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), int32_t>();\n"
+       << "  #pragma unroll\n"
        << "  for (uint16_t i = 0; i < cT.get_capacity(); ++i) {\n"
-       << "    if (cT.get_mask(i)) cT[i] = 0;\n"
+       << "    if (cT.is_valid_element(i)) cT[i] = 0;\n"
        << "  }\n"
        << "  for (int k = 0; k < K; k += " << tp.bk << ") {\n";
     EmitSliceA(ss, "tA", false, tp.bm, tp.bk, "k");
