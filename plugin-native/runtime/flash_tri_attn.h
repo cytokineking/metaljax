@@ -28,12 +28,6 @@ bool FlashDbSlabEnabled();
 bool FlashDirectPack4Enabled();
 bool FlashDirectPack4Enabled(int N, int T);
 
-// Returns true when Wave 5 M5 NAX D=32 Flash optimizations (log2-domain softmax,
-// mode::multiply first K-half / optional single-call K=32 tensor matmul2d,
-// vectorized drow / fused drow prologue, dq w8) are enabled. Default OFF
-// (fbc7.1 kernels); METALJAX_FLASH_V5_NAX=1 opts in for A/B benchmarking.
-bool FlashV5NaxEnabled();
-
 // Flash Triangle Attention (D == 16 or 32, BF16/FP16 Q/K/V/mask/bias; outputs
 // match declared input dtypes).
 // Dispatches to Metal 4 NAX on M5+ or portable simdgroup_matrix on M1-M4
