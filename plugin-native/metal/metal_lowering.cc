@@ -1067,10 +1067,6 @@ const bool kCsePass = EnvOn("METALJAX_CSE");
 const bool kCseComm = EnvOn("METALJAX_CSE_COMM");
 const bool kPeepholePass = EnvOn("METALJAX_PEEPHOLE");
 const bool kFuseAddMm = EnvOn("METALJAX_FUSE_ADDMM");
-const bool kChunkUseTapeCost = [] {
-  const char* v = std::getenv("METALJAX_CHUNK_USE_TAPE_COST");
-  return v != nullptr && std::string(v) == "1";
-}();
 const bool kFoldPass = EnvOn("METALJAX_FOLD");
 const int64_t kFoldMaxMb = EnvInt("METALJAX_FOLD_MAX_MB", 96);
 const int64_t kFoldTotalMb = EnvInt("METALJAX_FOLD_TOTAL_MB", 256);
@@ -8261,9 +8257,8 @@ absl::Status Lowering::LowerWhile(mlir::Operation* op) {
   // failed at run time, and the executor keeps the same memory itself
   // (`Program::set_no_chunk`, `Program::drop_compiled`).  Empty at lowering on
   // both engines, which is what a tape diff compares.
-  const int64_t chunk_cost = kChunkUseTapeCost ? gate_cost : cost;
   const int64_t chunkable =
-      (kCompileEnabled && chunk_cost <= kChunkMaxCost && pure) ? 1 : 0;
+      (kCompileEnabled && cost <= kChunkMaxCost && pure) ? 1 : 0;
   // The byte bound on a chunk (kChunkBytesMb / kChunkAccMb above): the
   // iterations whose traffic, net of the write-only accumulators, fits the
   // budget, floored at 2 -- and withheld when the accumulators themselves
