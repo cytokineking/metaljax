@@ -194,6 +194,11 @@ class MetalClient final : public xla::PjRtClient {
       xla::MaybeOwningMlirModule module,
       xla::CompileOptions options) override;
 
+  absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
+  LoadSerializedExecutable(absl::string_view serialized,
+                           std::optional<xla::CompileOptions> options,
+                           const xla::LoadOptions& load_options) override;
+
  private:
   std::vector<std::unique_ptr<MetalDevice>> owned_devices_;
   std::vector<std::unique_ptr<MetalMemorySpace>> owned_memory_spaces_;

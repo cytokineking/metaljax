@@ -10,9 +10,9 @@
 # plugin first, TF's LLVM instead aborts on duplicate CommandLine options).
 # It reached every keras / gemma-lib / maxtext benchmark row.
 #
-# Keep this list minimal and deliberate: these 7 C-ABI symbols are the complete
+# Keep this list minimal and deliberate: these 8 C-ABI symbols are the complete
 # public surface of libmetal_pjrt_native.dylib (PJRT entry, callback bridge,
-# MLX cache release / memory counters, and FreeBindCraft kernel capability mask).
+# MLX cache release / memory counters, and FreeBindCraft kernel capability masks).
 _GetPjrtApi
 _metaljax_native_set_callback_trampoline
 _metaljax_clear_cache
@@ -20,3 +20,4 @@ _metaljax_get_cache_memory
 _metaljax_get_active_memory
 _metaljax_get_peak_memory
 _metaljax_fbc_kernels_abi
+_metaljax_fbc_kernels_abi_v2

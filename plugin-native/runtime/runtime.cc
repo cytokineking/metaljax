@@ -9,6 +9,7 @@
 // themselves.
 
 #include "program.h"
+#include "m8_hooks.h"
 
 #include <chrono>
 #include <string>
@@ -17,6 +18,10 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <mutex>
 
 #include <mach/mach.h>       // phys_footprint: the guard's own metric
 #include <mach/task_info.h>
@@ -25,13 +30,86 @@
 
 namespace metaljax {
 
+int64_t CurrentGovBudget();
+int64_t CurrentFlushFootprintBytes();
+int64_t CurrentFlushClearBytes();
+
 namespace {
 
 // The op-unit budget the loop cadence below spends.
 int64_t g_flushed_cost = 0;
 
+// Consecutive bounded loop trims since the last full clear_cache(); keeps
+// Metal's live-buffer handle count bounded in long small-allocation loops.
+int64_t g_loop_trims_since_clear = 0;
+constexpr int64_t kLoopClearEveryTrims = 8;
+
 // The byte budget the ingest cadence below spends (see `ingest_account`).
 int64_t g_ingested_since_clear = 0;
+
+// M8-1: external opaque live peak (e.g. EvoTrunk's 25-65 GiB tape) invisible
+// to `mx::get_active_memory()` at flush boundaries. Protected by `g_ext_mu`,
+// capped to min(0.85 * flush_footprint_bytes, g_gov.budget), and decayed once
+// idle >= 30 s so stale peaks never retain memory after a phase finishes.
+std::mutex g_ext_mu;
+uint64_t g_ext_live_peak = 0;
+int64_t g_ext_live_stamp_ns = 0;
+constexpr int64_t kExtDecayGraceNs = 30LL * 1000 * 1000 * 1000;
+constexpr int64_t kExtDecayHalfLifeNs = 30LL * 1000 * 1000 * 1000;
+constexpr uint64_t kExtDecayMinBytes = 1ULL << 20;
+
+bool TapeAwareFlushEnabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("METALJAX_M8_TAPE_AWARE_FLUSH");
+    return v == nullptr || std::strcmp(v, "0") != 0;
+  }();
+  return on;
+}
+
+uint64_t ExternalLiveCapBytes() {
+  uint64_t cap = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+  const int64_t flush_fp = CurrentFlushFootprintBytes();
+  if (flush_fp > 0) {
+    const uint64_t fp = static_cast<uint64_t>(flush_fp);
+    cap = std::min(cap, (fp / 100ULL) * 85ULL);
+  }
+  const int64_t gov_budget = CurrentGovBudget();
+  if (g_gov.on && gov_budget > 0) {
+    cap = std::min(cap, static_cast<uint64_t>(gov_budget));
+  }
+  return cap;
+}
+
+uint64_t DecayExternalLiveLocked(uint64_t peak, int64_t stamp_ns,
+                                 int64_t now_ns) {
+  if (peak == 0ULL || stamp_ns <= 0 || now_ns <= stamp_ns) return peak;
+  const int64_t elapsed = now_ns - stamp_ns;
+  if (elapsed < kExtDecayGraceNs) return peak;
+  const int64_t shifts = 1 + (elapsed - kExtDecayGraceNs) / kExtDecayHalfLifeNs;
+  if (shifts >= 64) return 0ULL;
+  const uint64_t decayed = peak >> static_cast<int>(shifts);
+  return (decayed < kExtDecayMinBytes) ? 0ULL : decayed;
+}
+
+int64_t EffectiveExternalLivePeak() {
+  const uint64_t cap = ExternalLiveCapBytes();
+  const int64_t now_ns = timing_now_ns();
+  std::lock_guard<std::mutex> lock(g_ext_mu);
+  // M9-1: pure time-based decay on read (no mutation of stored peak/timestamp,
+  // so decay never depends on poll frequency).
+  const uint64_t decayed =
+      DecayExternalLiveLocked(g_ext_live_peak, g_ext_live_stamp_ns, now_ns);
+  return static_cast<int64_t>(std::min(decayed, cap));
+}
+
+int64_t SaturatingAddI64(int64_t a, int64_t b) {
+  if (a <= 0) return std::max<int64_t>(0, b);
+  if (b <= 0) return a;
+  if (a > std::numeric_limits<int64_t>::max() - b) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  return a + b;
+}
 
 }  // namespace
 
@@ -326,30 +404,66 @@ int64_t phys_footprint() {
 // asks for a SMALL cap still gets it: `execute_test`'s "the pool stays under
 // its bound" runs at 256 MB and must stay there.
 int64_t flush_bound(int64_t cache_now, const FlushState& st) {
-  const int64_t cap = g_cfg.flush_clear_bytes;
+  const int64_t cap = CurrentFlushClearBytes();
   if (cap < 0) return cap;                     // METALJAX_FLUSH_CLEAR_MB=-1
+  const int64_t flush_fp = CurrentFlushFootprintBytes();
+  const int64_t gov_budget = CurrentGovBudget();
   const int64_t floor = std::min(g_cfg.flush_floor_bytes, cap);
-  // The governor's veto (the no-panic contract): while the MACHINE is being
-  // squeezed -- the free list at a quarter of the governor's floor, or the
-  // kernel itself reporting pressure -- no program keeps a pool for
-  // convenience, whatever the rules below would have granted it. The HARD
-  // line deliberately, not the soft one the ingest pacer uses: a warm page
-  // cache puts free under the soft line routinely and this must not cost a
-  // training step its pool for that (memory.cc `being_squeezed`). Cached, so
-  // it costs a load and a branch; it can only ever LOWER the bound.
-  if (governor_squeezed()) return floor;
-  if (st.flushes < g_cfg.flush_main_flushes) return floor;   // rule 1
-  int64_t bound = cap;
-  if (g_cfg.flush_footprint_bytes > 0) {                     // rule 2
+  const bool need_foot = (flush_fp > 0) || (g_gov.on && gov_budget > 0);
+  int64_t live = 0;
+  bool have_live = false;
+  if (need_foot) {
     const int64_t foot = phys_footprint();
-    if (foot < 0) return floor;   // no reading: the conservative half of P25
-    const int64_t live = std::max<int64_t>(foot - cache_now, 0);
-    bound = std::min(bound, g_cfg.flush_footprint_bytes - live);
+    if (foot < 0) {
+      int64_t safe_floor = floor;
+      if (flush_fp > 0) safe_floor = std::min(safe_floor, flush_fp);
+      if (g_gov.on && gov_budget > 0) {
+        safe_floor = std::min(safe_floor, gov_budget);
+      }
+      return safe_floor;   // no reading: conservative floor, capped to budgets
+    }
+    live = std::max<int64_t>(foot - cache_now, 0);
+    have_live = true;
   }
-  if (g_cfg.flush_earn_mult > 0)                             // rule 3
-    bound = std::min(bound, std::min(g_cfg.flush_earn_mult * st.swing(),
-                                     st.peak_live()));
-  return std::min(cap, std::max(floor, bound));
+  auto apply_hard_clamps = [&](int64_t val) -> int64_t {
+    if (val < 0) return val;
+    val = std::min(val, cap);
+    if (have_live) {
+      if (flush_fp > 0) {
+        val = std::min(val, std::max<int64_t>(0, flush_fp - live));
+      }
+      if (g_gov.on && gov_budget > 0) {
+        val = std::min(val, std::max<int64_t>(0, gov_budget - live));
+      }
+    }
+    return val;
+  };
+  // The governor's veto (the no-panic contract), still hard-clamped against
+  // live footprint headroom so floor never retains bytes past budget.
+  if (governor_squeezed()) return apply_hard_clamps(floor);
+  const int64_t ext_peak =
+      TapeAwareFlushEnabled() ? EffectiveExternalLivePeak() : 0;
+  const bool tape_bypass = (ext_peak > floor);
+  if (!tape_bypass && st.flushes < g_cfg.flush_main_flushes) {
+    return apply_hard_clamps(floor);   // rule 1 (hard-clamped)
+  }
+  int64_t bound = cap;
+  if (flush_fp > 0) {                                        // rule 2
+    bound = std::min(bound, flush_fp - live);
+  }
+  if (g_cfg.flush_earn_mult > 0) {                           // rule 3
+    const int64_t eff_peak =
+        (ext_peak > 0)
+            ? std::min<int64_t>(
+                  static_cast<int64_t>(ExternalLiveCapBytes()),
+                  SaturatingAddI64(st.peak_live(), ext_peak))
+            : st.peak_live();
+    const int64_t eff_swing =
+        (ext_peak > 0) ? std::max(st.swing(), ext_peak) : st.swing();
+    bound = std::min(bound, std::min(g_cfg.flush_earn_mult * eff_swing,
+                                     eff_peak));
+  }
+  return apply_hard_clamps(std::max(floor, bound));
 }
 
 // ops.control._loop_flush: a sync point inside a loop. Evaluates pending
@@ -428,9 +542,50 @@ void loop_account(int64_t cost_units) {
   if (g_cfg.loop_clear_cost > 0 && g_flushed_cost >= g_cfg.loop_clear_cost) {
     g_flushed_cost = 0;
     g_stats.loop_clears++;
-    mx::clear_cache();
+    const bool squeezed = governor_squeezed();
+    const int64_t cache_now = static_cast<int64_t>(mx::get_cache_memory());
+    // Periodic full clear preserves Metal's live-buffer-count ceiling on long
+    // small-allocation loops (MLX's cache limit is denominated in bytes only).
+    const bool periodic_clear =
+        (g_loop_trims_since_clear + 1 >= kLoopClearEveryTrims);
+    bool did_full_clear = false;
+    if (squeezed || periodic_clear) {
+      g_loop_trims_since_clear = 0;
+      if (cache_now > 0 || squeezed) {
+        mx::clear_cache();
+        did_full_clear = true;
+      }
+    } else {
+      const int64_t clear_cap = CurrentFlushClearBytes();
+      if (clear_cap >= 0) {
+        g_loop_trims_since_clear++;
+        int64_t target = clear_cap;
+        const int64_t flush_fp = CurrentFlushFootprintBytes();
+        const int64_t gov_budget = CurrentGovBudget();
+        if (flush_fp > 0 || (g_gov.on && gov_budget > 0)) {
+          const int64_t foot = phys_footprint();
+          if (foot >= 0) {
+            const int64_t live = std::max<int64_t>(foot - cache_now, 0);
+            if (flush_fp > 0) {
+              target = std::min(target, std::max<int64_t>(0, flush_fp - live));
+            }
+            if (g_gov.on && gov_budget > 0) {
+              target = std::min(target, std::max<int64_t>(0, gov_budget - live));
+            }
+          } else {
+            target = std::min(target, std::max<int64_t>(0, g_cfg.flush_floor_bytes));
+            if (flush_fp > 0) target = std::min(target, flush_fp);
+            if (g_gov.on && gov_budget > 0) {
+              target = std::min(target, gov_budget);
+            }
+          }
+        }
+        if (cache_now > target) trim_cache(target);
+      }
+    }
     if (g_cfg.memdbg)
-      debug_line("[metaljax-mem] loop clear: active=" +
+      debug_line("[metaljax-mem] loop " +
+                 std::string(did_full_clear ? "clear" : "trim") + ": active=" +
                  std::to_string(mx::get_active_memory()) + "B cache=" +
                  std::to_string(mx::get_cache_memory()) + "B");
   }
@@ -537,6 +692,27 @@ bool loop_item_bool(const mx::array& a) {
   mx::array v = mx::astype(a, mx::bool_);
   loop_eval({v});
   return v.item<bool>();
+}
+
+void RecordExternalLivePeak(uint64_t bytes) {
+  const int64_t now_ns = timing_now_ns();
+  std::lock_guard<std::mutex> lock(g_ext_mu);
+  if (bytes == 0ULL) {
+    g_ext_live_peak = 0ULL;
+    g_ext_live_stamp_ns = 0;
+    return;
+  }
+  const uint64_t cap = ExternalLiveCapBytes();
+  const uint64_t clamped = std::min(bytes, cap);
+  const uint64_t decayed =
+      DecayExternalLiveLocked(g_ext_live_peak, g_ext_live_stamp_ns, now_ns);
+  // M9-1: only refresh (peak, timestamp) when the new sample meets or exceeds
+  // the current time-decayed peak, so small frequent writes cannot keep a
+  // stale large peak alive indefinitely.
+  if (clamped >= decayed) {
+    g_ext_live_peak = clamped;
+    g_ext_live_stamp_ns = (clamped > 0ULL) ? now_ns : 0;
+  }
 }
 
 }  // namespace metaljax

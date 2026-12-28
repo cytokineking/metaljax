@@ -186,6 +186,30 @@ enum Op : int {
   kFusedDropResAddFwd,kFusedDropResAddBwd,
   kFusedGateDropResAddFwd,kFusedGateDropResAddBwd,
   kFusedResLnFwd,kFusedResLnBwd,
+  kFusedDropResAddLnFwd,kFusedDropResAddLnBwd,
+  kFusedGateDropResAddLnFwd,kFusedGateDropResAddLnBwd,
+  kPairTransitionAddResFwd,kPairTransitionAddResBwd,
+  kTriMulV2OutFwd,kTriMulV2InFwd,
+  kTriMulV2OutFwdNosave,kTriMulV2InFwdNosave,
+  kTriMulV2OutBwd,kTriMulV2InBwd,
+  kEvoTrunkT0Fwd,
+  kEvoTrunkGradFwd,
+  kEvoTrunkGradBwd,
+  kEvoTrunkReleaseTape,
+  kFlashIpaFwd,
+  kFlashIpaBwd,
+  kFlashIpaFusedLnFwd,
+  kFlashIpaFusedLnBwd,
+  kFlashIpaPairLnBiasFwd,
+  kFlashIpaPairLnBiasBwd,
+  kFlashTriAttnKvOnlyFwd,
+  kFlashTriAttnKvOnlyFwdNosave,
+  kFlashTriAttnQkvFgBwd,
+  kStructModuleLoopFwd,
+  kStructModuleLoopBwd,
+  kTemplatePairStackFwd,
+  kTemplatePairStackBwd,
+  kPackEvoRngKeys,
   // M5b: a counted loop msl_scan planned into one generated Metal kernel,
   // and a site where the handler computes on the HOST. Both were lowered by
   // src/metaljax/tape.py; the pseudo-names below are how it asked for them.
@@ -851,6 +875,37 @@ extern thread_local const SpecFrame* t_spec_frame;
 bool LoopSpecializeEnabled();
 int64_t LoopSpecializeMax();
 
+// Cached loop in-flight window plan (control.cc `run_single_bounded`), keyed
+// by shape/config hash so repeated calls to the same Program skip the probe.
+struct CachedLoopWindow {
+  size_t unit_bytes = 0;
+  int group = 0;
+  int keep = 0;
+  bool valid = false;
+};
+
+struct LoopWindowCache {
+  mutable std::mutex mu;
+  mutable std::unordered_map<uint64_t, CachedLoopWindow> entries;
+
+  std::optional<CachedLoopWindow> get(uint64_t key) const {
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = entries.find(key);
+    if (it == entries.end() || !it->second.valid) return std::nullopt;
+    return it->second;
+  }
+
+  void put(uint64_t key, CachedLoopWindow val) const {
+    std::lock_guard<std::mutex> lock(mu);
+    entries[key] = val;
+  }
+
+  void clear() const {
+    std::lock_guard<std::mutex> lock(mu);
+    entries.clear();
+  }
+};
+
 class Program {
  public:
   explicit Program(int num_slots, int num_args);
@@ -985,9 +1040,19 @@ class Program {
     return true;
   }
 
+  const LoopWindowCache& loop_window_cache() const {
+    return loop_window_cache_;
+  }
+
   size_t num_ops() const { return ops_.size(); }
   int num_slots() const { return nslots_; }
   int num_args() const { return nargs_; }
+  const std::vector<Entry>& ops() const { return ops_; }
+  const std::vector<int>& outputs() const { return outputs_; }
+  const std::vector<int>& copies() const { return copies_; }
+  bool compile_enabled() const { return compile_; }
+  const std::vector<int>& anchors() const { return anchors_; }
+  int64_t max_repeat() const { return max_repeat_; }
 
   // opcode -> how many entries carry it, THIS program and its regions.
   // For the tests: it is what says a recognizer's root really became its
@@ -1117,6 +1182,10 @@ class Program {
     return st;
   }
 
+  // Whether anything in this program (or its regions) calls back into
+  // Python. Structure, not policy -- read off the tape, like reads_host.
+  bool has_host() const;
+
  private:
   void check_slot(int s) const;
 
@@ -1189,10 +1258,6 @@ class Program {
   // engine underneath, that is what makes the ladder terminate (msl.cc).
   void disable_msl_deep();
 
-  // Whether anything in this program (or its regions) calls back into
-  // Python. Structure, not policy -- read off the tape, like reads_host.
-  bool has_host() const;
-
   // Drop every compiled graph here and in the regions (compile.cc).
   void drop_compiled_deep();
 
@@ -1236,6 +1301,7 @@ class Program {
   int64_t chunk_plan_k_ = -1;
   int64_t window_group_ = -1;      // last narrated in-flight window (debug)
   int64_t window_keep_ = -1;
+  mutable LoopWindowCache loop_window_cache_;
   // P27 + P28: what this program's own flush history has established about
   // it -- the hard-flush count and the live-set water marks `flush_bound`'s
   // three rules read. See FlushState.

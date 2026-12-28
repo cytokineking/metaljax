@@ -22,13 +22,19 @@
 #include <deque>
 #include <exception>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace metaljax {
+
+int64_t CurrentGovBudget();
+int64_t CurrentFlushFootprintBytes();
 
 // P49's two knobs, read the way every other perf switch in the engine is
 // (`ops_shape.cc::StartPlanEnabled`): a static local, so a measurement pins
@@ -53,6 +59,30 @@ int64_t LoopSpecializeMax() {
     return parsed < 0 ? int64_t{0} : parsed;
   }();
   return n;
+}
+
+bool LoopWindowCacheEnabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("METALJAX_LOOP_WINDOW_CACHE");
+    return v == nullptr || std::strcmp(v, "0") != 0;
+  }();
+  return on;
+}
+
+bool LoopAsyncKeep1Enabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("METALJAX_LOOP_ASYNC_KEEP1");
+    return v == nullptr || std::strcmp(v, "0") != 0;
+  }();
+  return on;
+}
+
+bool EagerAsyncKeep1Enabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("METALJAX_EAGER_ASYNC_KEEP1");
+    return v == nullptr || std::strcmp(v, "0") != 0;
+  }();
+  return on && LoopAsyncKeep1Enabled();
 }
 
 namespace {
@@ -247,6 +277,7 @@ class LoopWindow {
     }
   }
 
+  void clear() { ring_.clear(); }
   bool empty() const { return ring_.empty(); }
   int64_t waits() const { return waits_; }
 
@@ -270,6 +301,129 @@ int64_t window_keep(int64_t budget, int64_t unit, int64_t max_keep) {
   const int64_t fit = budget / std::max<int64_t>(unit, 1) - 1;
   return std::max<int64_t>(1, std::min<int64_t>(fit, std::max<int64_t>(
                                                         max_keep, 1)));
+}
+
+uint64_t hash_mix(uint64_t h, uint64_t v) {
+  h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+  return h;
+}
+
+uint64_t compute_window_key(const Program* body,
+                            const std::vector<mx::array>& ins, int64_t trip,
+                            int64_t param_a, int64_t param_b, int64_t budget,
+                            int64_t cap, bool compiled, bool is_chunked) {
+  uint64_t h = 0xcbf29ce484222325ULL;
+  h = hash_mix(h, reinterpret_cast<uintptr_t>(body));
+  h = hash_mix(h, static_cast<uint64_t>(trip));
+  h = hash_mix(h, static_cast<uint64_t>(param_a));
+  h = hash_mix(h, static_cast<uint64_t>(param_b));
+  h = hash_mix(h, static_cast<uint64_t>(budget));
+  h = hash_mix(h, static_cast<uint64_t>(cap));
+  h = hash_mix(h, (compiled ? 1ULL : 0ULL) | (is_chunked ? 2ULL : 0ULL));
+  h = hash_mix(h, static_cast<uint64_t>(ins.size()));
+  for (const mx::array& a : ins) {
+    h = hash_mix(h, static_cast<uint64_t>(a.dtype().val()));
+    h = hash_mix(h, static_cast<uint64_t>(a.ndim()));
+    for (mx::ShapeElem d : a.shape())
+      h = hash_mix(h, static_cast<uint64_t>(d));
+  }
+  return h;
+}
+
+thread_local LoopWindow t_eager_window;
+thread_local LoopWindow t_loop_tail_window;
+thread_local int t_interpret_depth = 0;
+
+void clear_async_windows_impl() {
+  t_eager_window.clear();
+  t_loop_tail_window.clear();
+}
+
+void drain_async_windows_impl() {
+  t_loop_tail_window.keep_at_most(0);
+  t_eager_window.keep_at_most(0);
+}
+
+// Monotonic per-Program IDs for thread-local `prove_compiled` tracking without
+// modifying program.h (prevents pointer-reuse ABA and cross-thread false hits
+// because MLX's compile cache is thread-local).
+std::mutex g_prog_id_mu;
+std::unordered_map<const Program*, uint64_t> g_prog_ids;
+uint64_t g_next_prog_id = 1;
+
+uint64_t program_proven_id(const Program* body) {
+  std::lock_guard<std::mutex> lock(g_prog_id_mu);
+  auto it = g_prog_ids.find(body);
+  if (it != g_prog_ids.end()) return it->second;
+  const uint64_t id = g_next_prog_id++;
+  g_prog_ids.emplace(body, id);
+  return id;
+}
+
+void forget_program_proven_id_impl(const Program* body) {
+  std::lock_guard<std::mutex> lock(g_prog_id_mu);
+  g_prog_ids.erase(body);
+}
+
+struct ProvenKey {
+  uint64_t prog_id;
+  int repeat;
+  bool operator==(const ProvenKey& o) const {
+    return prog_id == o.prog_id && repeat == o.repeat;
+  }
+};
+
+struct ProvenKeyHash {
+  size_t operator()(const ProvenKey& k) const {
+    return static_cast<size_t>(
+        hash_mix(k.prog_id, static_cast<uint64_t>(k.repeat)));
+  }
+};
+
+constexpr size_t kMaxThreadProvenEntries = 4096;
+thread_local std::unordered_set<ProvenKey, ProvenKeyHash> t_proven_compiled;
+
+bool M8ActiveKeep1Enabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("METALJAX_M8_ACTIVE_KEEP1");
+    return v == nullptr || std::strcmp(v, "0") != 0;
+  }();
+  return on;
+}
+
+// Memory-proportional headroom gate for async keep=1 flushes: keeps async
+// overlap active when live memory (active MLX arrays and phys_footprint net of
+// idle recyclable MLX cache) is <= 20 GiB (capped at flush_footprint/4) AND raw
+// phys_footprint stays strictly below 0.78 * flush_footprint_bytes (and 0.78 *
+// governor budget when active) so warm tape pools never kill async pipelining
+// while high-footprint runs (e.g. N>=1024) still fall back cleanly.
+bool async_keep1_footprint_ok() {
+  const int64_t foot = phys_footprint();
+  if (foot < 0) return false;
+  const int64_t flush_fp = CurrentFlushFootprintBytes();
+  const int64_t gov_budget = CurrentGovBudget();
+  const int64_t cap =
+      flush_fp > 0
+          ? std::min<int64_t>(flush_fp / 4, 20LL << 30)
+          : (20LL << 30);
+  if (!M8ActiveKeep1Enabled()) {
+    return foot <= cap;
+  }
+  const int64_t cache =
+      std::max<int64_t>(0, static_cast<int64_t>(mx::get_cache_memory()));
+  const int64_t active =
+      std::max<int64_t>(0, static_cast<int64_t>(mx::get_active_memory()));
+  const int64_t live_foot = foot - std::min<int64_t>(foot, cache);
+  if (active > cap || live_foot > cap) return false;
+  if (flush_fp > 0) {
+    const int64_t hard_cap = (flush_fp / 100LL) * 78LL;
+    if (foot >= hard_cap) return false;
+  }
+  if (g_gov.on && gov_budget > 0) {
+    const int64_t gov_hard_cap = (gov_budget / 100LL) * 78LL;
+    if (foot >= gov_hard_cap) return false;
+  }
+  return true;
 }
 
 // One uncompiled application of a loop body.
@@ -507,6 +661,48 @@ std::vector<mx::array> run_chunked(Program* body,
   bool measure = budget > 0 && body_bytes > 0 && nchunks > 1 &&
                  K * body_bytes * queued_max > budget;
   int64_t keep = inflight;
+  const bool cache_enabled = LoopWindowCacheEnabled();
+  const bool async_enabled = LoopAsyncKeep1Enabled();
+  const bool is_compiled = body->may_compile(static_cast<int>(K));
+  const bool squeezed =
+      (cache_enabled || async_enabled) ? governor_squeezed() : false;
+  // Only cache compiled loops (interpreted loops may have data-dependent
+  // branches with varying working sets).
+  const bool use_win_cache = cache_enabled && is_compiled && budget > 0 &&
+                             nchunks > 1 && !squeezed &&
+                             t_msl_pending.empty();
+  const uint64_t win_key =
+      use_win_cache
+          ? compute_window_key(body, ins, trip, K, sync_every, budget, inflight,
+                               is_compiled, true)
+          : 0;
+  bool win_cache_hit = false;
+  int64_t cached_unit = 0;
+  if (squeezed && budget > 0 && nchunks > 1) {
+    keep = 1;
+    measure = false;
+  } else if (use_win_cache && measure) {
+    if (std::optional<CachedLoopWindow> cached =
+            body->loop_window_cache().get(win_key);
+        cached && cached->group == static_cast<int>(K) && cached->keep >= 1) {
+      measure = false;
+      keep = std::max<int64_t>(1, std::min<int64_t>(cached->keep, inflight));
+      cached_unit = static_cast<int64_t>(cached->unit_bytes);
+      win_cache_hit = true;
+      if (g_cfg.debug && body->narrate_window(K, keep))
+        debug_print("chunked loop window (cached): trip=" +
+                    std::to_string(trip) + " K=" + std::to_string(K) +
+                    " measured=" + mb_str(cached_unit) +
+                    "MB/chunk budget=" + mb_str(budget) +
+                    "MB keep=" + std::to_string(keep));
+    }
+  }
+  (void)win_cache_hit;
+  // If we are about to probe chunk active-memory growth, drain any prior
+  // loop's async tail so its completion frees cannot corrupt this reading.
+  if (measure) {
+    drain_async_windows_impl();
+  }
   // How a chunk's bytes are read.  Not on chunk 0: its submission also
   // evaluates whatever the loop's initial carries still owe, and on a
   // program's first call `prove_compiled` has already settled it.  Not by
@@ -522,7 +718,8 @@ std::vector<mx::array> run_chunked(Program* body,
   // `inflight` applies, which waits on nothing before chunk `inflight`.
   // Synchronous submissions (an unproven kernel pending, a `sync_every`
   // flush) complete before they return and are never sampled.
-  int64_t unit = 0, samples = 0;
+  int64_t unit = cached_unit, samples = 0;
+  bool probed_this_call = false;
   LoopWindow ring;
   for (int64_t i = 0; i < nchunks; i++) {
     const bool probe = measure && i >= 1 && t_msl_pending.empty();
@@ -534,6 +731,7 @@ std::vector<mx::array> run_chunked(Program* body,
     const bool async = !flush && submits_async(vals);
     if (flush) {
       loop_flush(vals, sync_every * K * cost);
+      clear_async_windows_impl();
     } else {
       loop_submit(vals);
     }
@@ -543,9 +741,17 @@ std::vector<mx::array> run_chunked(Program* body,
       unit = std::max<int64_t>({unit, active_bytes() - before, 1});
       keep = window_keep(budget, unit, inflight);
       samples++;
+      probed_this_call = true;
     }
-    if (measure && samples == 2) {
+    if (measure && (samples == 2 || (samples == 1 && i + 1 == nchunks))) {
       measure = false;
+      if (use_win_cache && unit > 0 && t_msl_pending.empty() &&
+          !governor_squeezed()) {
+        body->loop_window_cache().put(
+            win_key, CachedLoopWindow{static_cast<size_t>(unit),
+                                      static_cast<int>(K),
+                                      static_cast<int>(keep), true});
+      }
       if (g_cfg.debug && body->narrate_window(K, keep))
         debug_print("chunked loop window: trip=" + std::to_string(trip) +
                     " K=" + std::to_string(K) + " est=" +
@@ -560,7 +766,45 @@ std::vector<mx::array> run_chunked(Program* body,
   }
   for (int64_t i = 0; i < rem; i++)
     vals = chunk(1, start + nchunks * K + i, vals);
-  loop_flush(vals, (trip % std::max<int64_t>(sync_every * K, 1)) * cost);
+  const int64_t tail_cost = (trip % std::max<int64_t>(sync_every * K, 1)) * cost;
+  // Short-circuit LoopAsyncKeep1Enabled() before touching governor state or
+  // footprint counters so =0 rollback is exact.
+  bool async_tail = false;
+  if (async_enabled && !probed_this_call && t_msl_pending.empty() &&
+      !squeezed && async_keep1_footprint_ok()) {
+    // Drain prior queued tail before checking headroom and submitting async.
+    t_loop_tail_window.keep_at_most(0);
+    async_tail = (unit <= 0 || governor_fits(2 * unit));
+  }
+  if (async_tail) {
+    const bool had_pending = submits_async(vals);
+    bool tail_async = false;
+    try {
+      loop_submit(vals);
+      tail_async = had_pending || !ring.empty();
+    } catch (const std::exception& ex) {
+      if (is_resource_limit(ex)) {
+        // Never re-eval the same arrays after async_eval fails (may hang on
+        // unsignaled events). Clear windows/cache and rethrow so run_while
+        // retries cleanly from original carries.
+        debug_print("Metal buffer limit hit at async chunked tail; clearing "
+                    "windows/cache and rethrowing");
+        g_stats.limit_retries++;
+        clear_async_windows_impl();
+        gc_collect();
+        mx::clear_cache();
+      }
+      throw;
+    }
+    if (tail_async) {
+      t_loop_tail_window.submitted(vals, true);
+      t_loop_tail_window.keep_at_most(1);
+    }
+    loop_account(tail_cost);
+  } else {
+    loop_flush(vals, tail_cost);
+    clear_async_windows_impl();
+  }
   return vals;
 }
 
@@ -623,9 +867,20 @@ class BodyRunner {
         // Inside the try on purpose: this is where a body MLX cannot
         // generate kernels for reports itself. Synchronous (not
         // async_eval) — a Metal build error raised on a worker thread
-        // aborts the process.
+        // aborts the process. Track proven (prog_id, repeat) thread-locally
+        // because MLX's compile cache is thread-local.
         phase = "eval";
-        mx::eval(out);
+        if (LoopWindowCacheEnabled() && compiled_) {
+          const ProvenKey pk{program_proven_id(body_), repeat_};
+          if (t_proven_compiled.find(pk) == t_proven_compiled.end()) {
+            mx::eval(out);
+            if (t_proven_compiled.size() >= kMaxThreadProvenEntries)
+              t_proven_compiled.clear();
+            t_proven_compiled.insert(pk);
+          }
+        } else {
+          mx::eval(out);
+        }
         probe_ = false;
       }
       limit_retries_ = 0;
@@ -649,6 +904,7 @@ class BodyRunner {
       // BOUNDED: retrying an oversized compiled trace forever once
       // livelocked a worker for hours.
       if (limit_retries_ == 2 && compiled_) {
+        forget_program_proven_id_impl(body_);
         body_->drop_compiled();
         bind();
       } else if (limit_retries_ > 3) {
@@ -663,6 +919,7 @@ class BodyRunner {
                 " slots=" + std::to_string(body_->num_slots()) +
                 " args=" + std::to_string(body_->num_args()) +
                 " error=" + failure);
+    forget_program_proven_id_impl(body_);
     body_->drop_compiled();
     bind();
     return std::nullopt;
@@ -717,16 +974,68 @@ std::vector<mx::array> run_single_bounded(Program* body, BodyRunner& runner,
                                           int64_t hard_every, int64_t cost,
                                           int64_t budget, int64_t body_bytes,
                                           int64_t start, int counter_slot,
-                                          mx::Dtype counter_dtype) {
+                                          mx::Dtype counter_dtype,
+                                          bool force_keep1 = false) {
   LoopWindow window;
   (void)caps;
   (void)start;
   (void)counter_slot;
   (void)counter_dtype;
 
-  // (1)
+  // Only cache compiled loops, and short-circuit LoopWindowCacheEnabled()
+  // before touching governor_squeezed().
+  const bool cache_enabled = LoopWindowCacheEnabled();
+  const bool use_win_cache = cache_enabled && runner.compiled() &&
+                             budget > 0 && t_msl_pending.empty() &&
+                             !governor_squeezed();
+  const uint64_t win_key =
+      use_win_cache
+          ? compute_window_key(body, vals, trip, period, hard_every, budget,
+                               force_keep1 ? 1 : hard_every, runner.compiled(),
+                               false)
+          : 0;
+  std::optional<CachedLoopWindow> cached;
+  if (use_win_cache) cached = body->loop_window_cache().get(win_key);
+
+  if (cached && cached->group >= 1 && cached->keep >= 1) {
+    // Warm path: skip iter-1 blocking loop_eval and iter-2
+    // DispatchSnapshotSettled() drain; reuse the proven (group, keep) window.
+    const int64_t group = std::max<int64_t>(1, cached->group);
+    const int64_t keep =
+        force_keep1 ? 1 : std::max<int64_t>(1, cached->keep);
+    int64_t pending = 0, submits = 0, max_active = 0;
+    for (int64_t i = 1; i <= trip; i++) {
+      vals = runner.run_one(vals);
+      pending++;
+      if (pending >= group) {
+        const bool async = submits_async(vals);
+        loop_submit(vals);
+        if (!async) clear_async_windows_impl();
+        submits++;
+        pending = 0;
+        if (g_cfg.debug) max_active = std::max(max_active, active_bytes());
+        window.submitted(vals, async);
+        window.keep_at_most(keep);
+      }
+      if (i % period == 0) loop_account(period * cost);
+    }
+    if (g_cfg.debug && body->narrate_window(group, keep))
+      debug_print("loop window (cached): trip=" + std::to_string(trip) +
+                  " period=" + std::to_string(period) + " est=" +
+                  mb_str(body_bytes) + "MB/iter cached=" +
+                  mb_str(static_cast<int64_t>(cached->unit_bytes)) +
+                  "MB/iter budget=" + mb_str(budget) + "MB group=" +
+                  std::to_string(group) + " keep=" + std::to_string(keep) +
+                  " submits=" + std::to_string(submits) +
+                  " waits=" + std::to_string(window.waits()) +
+                  " max_active=" + mb_str(max_active) + "MB");
+    return vals;
+  }
+
+  // (1) Cold probe path (or squeezed / cache disabled).
   vals = runner.run_one(vals);
   loop_eval(vals);
+  clear_async_windows_impl();
   if (period == 1) loop_account(cost);
 
   // What one iteration holds: the estimate until (2) reads it.  `how` says
@@ -740,8 +1049,10 @@ std::vector<mx::array> run_single_bounded(Program* body, BodyRunner& runner,
     const int64_t u = std::max<int64_t>(unit, 1);
     if (async_mode) {
       group = std::max<int64_t>(1, std::min<int64_t>(period, budget / (3 * u)));
-      keep = window_keep(budget, group * u,
-                         std::max<int64_t>(1, hard_every / group));
+      keep = force_keep1
+                 ? 1
+                 : window_keep(budget, group * u,
+                               std::max<int64_t>(1, hard_every / group));
     } else {
       // Every submission blocks until it completes, so one is in flight at a
       // time and it alone must fit.
@@ -797,6 +1108,13 @@ std::vector<mx::array> run_single_bounded(Program* body, BodyRunner& runner,
           bounded = true;
         }
         plan(async_mode);
+        if (use_win_cache && async_mode && measured && unit > 0 &&
+            t_msl_pending.empty() && !governor_squeezed()) {
+          body->loop_window_cache().put(
+              win_key, CachedLoopWindow{static_cast<size_t>(unit),
+                                        static_cast<int>(group),
+                                        static_cast<int>(keep), true});
+        }
       }
       window.submitted(vals, async);
       window.keep_at_most(keep);   // (3)
@@ -816,6 +1134,76 @@ std::vector<mx::array> run_single_bounded(Program* body, BodyRunner& runner,
 }
 
 }  // namespace
+
+// Internal hooks shared with program.cc (keeps program.h unchanged).
+void ClearAsyncFlushWindows() { clear_async_windows_impl(); }
+
+void ForgetProgramProvenId(const Program* body) {
+  forget_program_proven_id_impl(body);
+}
+
+void AsyncFlushWindowGuardEnter() { t_interpret_depth++; }
+
+void AsyncFlushWindowGuardExit(bool unwinding) noexcept {
+  if (t_interpret_depth > 0) t_interpret_depth--;
+  if (t_interpret_depth != 0) return;
+  if (unwinding) {
+    clear_async_windows_impl();
+    return;
+  }
+  try {
+    drain_async_windows_impl();
+  } catch (...) {
+    clear_async_windows_impl();
+  }
+}
+
+bool TryEagerFlushAsyncKeep1(const std::vector<mx::array>& live,
+                             int64_t pending_bytes, bool* out_settled_sync) {
+  if (out_settled_sync != nullptr) *out_settled_sync = false;
+  // Short-circuit EagerAsyncKeep1Enabled() before touching governor state or
+  // footprint counters so =0 rollback is exact.
+  if (!EagerAsyncKeep1Enabled() || !t_msl_pending.empty() ||
+      g_cfg.loop_inflight_bytes <= 0 || governor_squeezed() ||
+      !async_keep1_footprint_ok()) {
+    return false;
+  }
+  // Drain any previous queued eager flush before checking headroom and
+  // submitting the next async_eval.
+  t_eager_window.keep_at_most(0);
+  const int64_t need = std::max<int64_t>(pending_bytes, 0) * 2;
+  if (need > 0 && !governor_fits(need)) return false;
+
+  const int64_t t0 = timing_now_ns();
+  struct Charge {
+    int64_t t0;
+    ~Charge() { g_stats.flush_eval_ns += timing_now_ns() - t0; }
+  } charge{t0};
+
+  const bool async = submits_async(live);
+  try {
+    loop_submit(live);
+  } catch (const std::exception& e) {
+    if (is_resource_limit(e)) {
+      // Never re-eval the same arrays after async_eval fails (may hang on
+      // unsignaled events). Clear windows/cache and rethrow so the outer
+      // recovery ladder retries with freshly built arrays.
+      debug_print("Metal buffer limit hit at async eager flush; clearing "
+                  "windows/cache and rethrowing");
+      g_stats.limit_retries++;
+      clear_async_windows_impl();
+      gc_collect();
+      mx::clear_cache();
+    }
+    throw;
+  }
+  if (async) {
+    t_eager_window.submitted(live, true);
+    t_eager_window.keep_at_most(1);
+  }
+  if (out_settled_sync != nullptr) *out_settled_sync = false;
+  return true;
+}
 
 // P49. The start indices this body's dynamic slices and updates take at ONE
 // loop position, resolved on the host. Declared in program.h, where the rule
@@ -1125,15 +1513,21 @@ void Program::run_while(const Entry& e,
     // which bounds what it leaves in flight, and it is left exactly as it
     // was.  Everywhere else, the cadence below exactly as it was.
     const int64_t budget = g_cfg.loop_inflight_bytes;
-    const bool self_settling =
+    const bool self_settling_raw =
         !runner.compiled() && g_cfg.eager_flush_bytes > 0 &&
         g_cfg.flush_sync_every == 1 && body_bytes >= g_cfg.eager_flush_bytes;
+    const bool async_keep1_self =
+        self_settling_raw && LoopAsyncKeep1Enabled() && budget > 0 &&
+        !governor_squeezed() && body_bytes <= budget / 4 &&
+        governor_fits(2 * body_bytes);
+    const bool self_settling = self_settling_raw && !async_keep1_self;
     if (budget > 0 && body_bytes > 0 && trip >= 2 && !self_settling &&
         std::min(trip, hard_every) * body_bytes > budget) {
       vals = run_single_bounded(body, runner, body_caps, std::move(vals), trip,
                                 period, hard_every, cost, budget, body_bytes,
                                 start, static_cast<int>(k),
-                                ins[static_cast<size_t>(k)].dtype());
+                                ins[static_cast<size_t>(k)].dtype(),
+                                /*force_keep1=*/async_keep1_self);
       write_results(e, env, vals);
       return;
     }

@@ -43,6 +43,49 @@ std::vector<mlx::core::array> PairTransitionBackward(
     bool need_weight_grads = false,
     bool add_residual = false);
 
+// Runtime availability probe for fused PairTransition + residual add
+// (advertises kCapFbc8PairTransAddRes = 0x2000 in metaljax_fbc_kernels_abi).
+// Stubbed false in M2-0 until M2-1b lands.
+bool PairTransitionAddResAvailable();
+
+// Fused PairTransition + external residual add forward:
+//   out = residual + relu(x_normed @ w1 + b1) @ w2 + b2
+// xs = {x_normed [..., C], w1 [C, H], b1 [H], w2 [H, C], b2 [C],
+//       residual [..., C]}
+// Returns: {out [..., C], relu_mask [..., (H+31)/32] uint32}
+std::vector<mlx::core::array> PairTransitionAddResForward(
+    const std::vector<mlx::core::array>& xs,
+    bool need_mask = true);
+
+// Backward (d_residual == dy identically in Python VJP, so no extra copy):
+// xs = {dy [..., C], x_normed [..., C], w1 [C, H], w2 [H, C],
+//       relu_mask [..., (H+31)/32] uint32}
+// Returns: {dx_normed [..., C]} when !emit_weight_grad_slots, or
+//          {dx_normed [..., C], dw1 [C, H], db1 [H], dw2 [H, C], db2 [C]}
+//          when emit_weight_grad_slots (lazy zeros when !need_weight_grads).
+std::vector<mlx::core::array> PairTransitionAddResBackward(
+    const std::vector<mlx::core::array>& xs,
+    bool need_weight_grads = false,
+    bool emit_weight_grad_slots = false);
+
+// Zero-slice slab-direct C=128 PairTransition + external residual add (no mask)
+// for Evoformer forward (`evo_trunk_fwd.cc:3193`):
+//   out = residual + relu(x @ w1 + b1) @ w2 + b2
+// where w1 [128, H], b1 [H], w2 [H, 128], b2 [128] live inside `bf16_slab` at
+// element offsets `off_w1`, `off_b1`, `off_w2`, `off_b2`.
+// Dispatches static tensor_inline Metal 4 MPP matmul2d (relaxed_precision=false,
+// zero compiler_barrier) on M5+ NAX when METALJAX_M9_PAIR_TRANS_V2!=0, and
+// falls back cleanly to PairTransitionAddResForward when disabled or gen < 17.
+mlx::core::array PairTransitionAddResC128FromSlab(
+    const mlx::core::array& x,
+    const mlx::core::array& bf16_slab,
+    const mlx::core::array& residual,
+    int64_t off_w1,
+    int64_t off_b1,
+    int64_t off_w2,
+    int64_t off_b2,
+    int H);
+
 }  // namespace metaljax
 
 #endif  // METALJAX_PAIR_TRANSITION_H_

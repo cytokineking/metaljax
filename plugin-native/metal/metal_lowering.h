@@ -142,6 +142,10 @@ absl::StatusOr<LoweredProgram> LowerModuleFused(
     mlir::ModuleOp module, const std::vector<mlx::core::array>& args,
     bool proj_packs = true);
 
+// Returns true when any recognizer in LowerModuleFused matches on `module`.
+// Safe to call at SerializeExecutable() time with no runtime args/buffers.
+bool ModuleHasFusablePatterns(mlir::ModuleOp module, bool proj_packs = true);
+
 }  // namespace metaljax
 
 #endif  // METALJAX_PLUGIN_NATIVE_METAL_METAL_LOWERING_H_

@@ -85,6 +85,58 @@ std::vector<mlx::core::array> FusedResLnBackward(
     const std::vector<mlx::core::array>& xs,
     float eps = 1e-5f);
 
+// Runtime availability probe for fused drop_res_add_ln / gate_drop_res_add_ln
+// kernels (advertises kCapFbc8DropResAddLn = 0x800 in metaljax_fbc_kernels_abi).
+// Stubbed false in M2-0 until M2-1a lands.
+bool EvoPostOpLnAvailable();
+
+// Fused dropout + optional bias + residual add + Haiku two-pass FP32 LayerNorm:
+//   res_out = round_to_act_dtype(residual + apply_drop(x + (has_bias ? bias : 0)))
+//   ln_out  = haiku_ln(float(res_out), gamma, has_ln_offset ? beta : 0, eps)
+// xs = {residual [..., C], x [..., C], bias [C] (ignored if !has_bias),
+//       gamma [C], beta [C] (ignored if !has_ln_offset),
+//       rng_key [2] or [B, 2] uint32, drop_rate [1] f32, eps [1] f32}
+// Returns: {res_out [..., C], ln_out [..., C]}
+std::vector<mlx::core::array> FusedDropResAddLnForward(
+    const std::vector<mlx::core::array>& xs,
+    int bcast_mode,
+    bool has_bias,
+    bool has_ln_offset = true);
+
+// Backward (frozen-weight d_residual, dx; need_param_grads forwarded for M2-1a):
+// xs = {d_res_out [..., C], d_ln_out [..., C], res_out [..., C], gamma [C],
+//       rng_key [2] or [B, 2] uint32, drop_rate [1] f32, eps [1] f32}
+// Returns: {d_residual [..., C], dx [..., C]}
+std::vector<mlx::core::array> FusedDropResAddLnBackward(
+    const std::vector<mlx::core::array>& xs,
+    int bcast_mode,
+    bool has_bias = true,
+    bool need_param_grads = false);
+
+// Fused gate + optional biases + dropout + residual add + Haiku LayerNorm:
+// xs = {residual [..., C], x [..., C], bias [C], gate [..., C], gate_bias [C],
+//       gamma [C], beta [C] (ignored if !has_ln_offset),
+//       rng_key [2] or [B, 2] uint32, drop_rate [1] f32, eps [1] f32}
+// Returns: {res_out [..., C], ln_out [..., C]}
+std::vector<mlx::core::array> FusedGateDropResAddLnForward(
+    const std::vector<mlx::core::array>& xs,
+    int bcast_mode,
+    bool has_bias,
+    bool has_gate_bias = true,
+    bool has_ln_offset = true);
+
+// Backward (frozen-weight d_residual, dx, dgate; need_param_grads forwarded):
+// xs = {d_res_out [..., C], d_ln_out [..., C], res_out [..., C], x [..., C],
+//       bias [C], gate [..., C], gate_bias [C], gamma [C],
+//       rng_key [2] or [B, 2] uint32, drop_rate [1] f32, eps [1] f32}
+// Returns: {d_residual [..., C], dx [..., C], dgate [..., C]}
+std::vector<mlx::core::array> FusedGateDropResAddLnBackward(
+    const std::vector<mlx::core::array>& xs,
+    int bcast_mode,
+    bool has_bias,
+    bool has_gate_bias = true,
+    bool need_param_grads = false);
+
 }  // namespace metaljax
 
 #endif  // METALJAX_EVO_POST_OP_H_

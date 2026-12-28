@@ -49,10 +49,12 @@ namespace metaljax {
 class MetalExecutable final : public xla::PjRtExecutable {
  public:
   MetalExecutable(std::shared_ptr<const LoweredProgram> lowered,
-                  xla::CompileOptions options, std::string name)
+                  xla::CompileOptions options, std::string name,
+                  uint64_t caps_v2 = 0)
       : lowered_(std::move(lowered)),
         options_(std::move(options)),
-        name_(std::move(name)) {}
+        name_(std::move(name)),
+        caps_v2_(caps_v2) {}
 
   int num_replicas() const override { return 1; }
   int num_partitions() const override { return 1; }
@@ -111,20 +113,28 @@ class MetalExecutable final : public xla::PjRtExecutable {
   absl::StatusOr<absl::flat_hash_map<std::string, xla::PjRtValueType>>
   GetCostAnalysis() const override;
 
+  absl::StatusOr<std::string> SerializeExecutable() const override;
+
  private:
   std::shared_ptr<const LoweredProgram> lowered_;
   xla::CompileOptions options_;
   std::string name_;
+  uint64_t caps_v2_ = 0;
   mutable std::mutex hlo_mu_;
   mutable std::shared_ptr<xla::HloModule> hlo_;
 };
+
+absl::StatusOr<std::string> SerializeMetalExecutableFromLowered(
+    const LoweredProgram& lowered, absl::string_view name, uint64_t caps_v2);
+absl::StatusOr<LoweredProgram> RebuildLoweredFromStablehlo(
+    absl::string_view stablehlo);
 
 class MetalLoadedExecutable final : public xla::PjRtLoadedExecutable {
  public:
   MetalLoadedExecutable(xla::PjRtClient* client, xla::PjRtDevice* device,
                         xla::PjRtMemorySpace* memory_space,
                         LoweredProgram lowered, xla::CompileOptions options,
-                        std::string name);
+                        std::string name, uint64_t caps_v2 = 0);
 
   xla::PjRtClient* client() const override { return client_; }
   xla::PjRtExecutable* GetExecutable() const override {

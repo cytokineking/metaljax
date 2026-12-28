@@ -6,9 +6,11 @@ Licensed under the Apache License, Version 2.0.
 #include "metal/metal_executable.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -25,11 +27,14 @@ Licensed under the Apache License, Version 2.0.
 #include "absl/strings/str_format.h"
 #include "absl/types/span.h"
 #include "metal/metal_buffer.h"
+#include "metal/metal_lowercache.h"
 #include "metal/metal_names.h"
 #include "metal/metal_recognize.h"
 #include "metal/metal_stream.h"
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
+#include "mlir/IR/Visitors.h"
 #include "mlx/mlx.h"
 #include "program.h"
 #include "xla/hlo/translate/stablehlo.h"
@@ -42,7 +47,20 @@ Licensed under the Apache License, Version 2.0.
 
 namespace metaljax {
 
+bool ConsumeHydratedMode1Tape(const std::shared_ptr<const Program>& prog);
+using StablehloValidatorFn = absl::Status (*)(absl::string_view);
+void RegisterStablehloValidatorForLowerCache(StablehloValidatorFn fn);
+absl::StatusOr<std::string> SerializeMetalExecutableMode2AllowHostLinalg(
+    const LoweredProgram& lowered, absl::string_view name, uint64_t caps_v2);
+
 namespace {
+
+std::atomic<int64_t> g_lower_module_fused_calls{0};
+
+const bool kLowerCacheTrace = [] {
+  const char* v = std::getenv("METALJAX_LOWERCACHE_TRACE");
+  return v != nullptr && std::strcmp(v, "1") == 0;
+}();
 
 namespace mx = mlx::core;
 
@@ -142,14 +160,15 @@ std::string StatsDelta(const Stats& before, const Stats& after) {
 MetalLoadedExecutable::MetalLoadedExecutable(
     xla::PjRtClient* client, xla::PjRtDevice* device,
     xla::PjRtMemorySpace* memory_space, LoweredProgram lowered,
-    xla::CompileOptions options, std::string name)
+    xla::CompileOptions options, std::string name, uint64_t caps_v2)
     : client_(client),
       device_(device),
       memory_space_(memory_space),
       lowered_(std::make_shared<const LoweredProgram>(std::move(lowered))),
       name_(std::move(name)),
       executable_(std::make_unique<MetalExecutable>(lowered_,
-                                                    std::move(options), name_)),
+                                                    std::move(options), name_,
+                                                    caps_v2)),
       device_assignment_(/*replica_count=*/1, /*computation_count=*/1) {
   // The space a result annotated `mhlo.memory_kind = "pinned_host"` is handed
   // back on.  Same unified pool as `memory_space_`, so this is which SPACE the
@@ -161,6 +180,19 @@ MetalLoadedExecutable::MetalLoadedExecutable(
   device_assignment_(0, 0) = device->id();
   logical_ids_.push_back(LogicalDeviceIds{/*replica=*/0, /*partition=*/0});
   devices_.push_back(device);
+  // Mode-1 zero-MLIR direct-tape hydration: when LoadSerializedExecutableImpl()
+  // already built lowered_->program from kFlagHasTape, skip re-running
+  // ParseMlirModuleString + LowerModuleFused on first Execute() while keeping
+  // stablehlo (if present) available for GetHloModules().
+  if (ConsumeHydratedMode1Tape(lowered_->program)) {
+    fuse_done_ = true;
+    if (kLowerCacheTrace) {
+      std::fprintf(stderr,
+                   "[metal-lowercache] skip_lower_module_fused name=%s\n",
+                   name_.c_str());
+      std::fflush(stderr);
+    }
+  }
 }
 
 const std::shared_ptr<const LoweredProgram>& MetalLoadedExecutable::Tape(
@@ -248,6 +280,13 @@ const std::shared_ptr<const LoweredProgram>& MetalLoadedExecutable::Tape(
   if (!module.ok()) return lowered_;
   absl::StatusOr<LoweredProgram> fused;
   try {
+    g_lower_module_fused_calls.fetch_add(1, std::memory_order_relaxed);
+    if (kLowerCacheTrace) {
+      std::fprintf(stderr,
+                   "[metal-lowercache] invoke_lower_module_fused name=%s\n",
+                   name_.c_str());
+      std::fflush(stderr);
+    }
     fused = LowerModuleFused(**module, inputs, /*proj_packs=*/!proj_off_);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[metaljax-native] %s: recognizers failed (%s)\n",
@@ -849,6 +888,287 @@ MetalExecutable::GetOutputMemoryKinds() const {
   for (const ValueSpec& spec : lowered_->results)
     kinds.push_back(spec.host_memory ? kHostMemoryKind : kMemoryKind);
   return std::vector<std::vector<absl::string_view>>{std::move(kinds)};
+}
+
+absl::StatusOr<std::string> MetalExecutable::SerializeExecutable() const {
+  return SerializeMetalExecutableFromLowered(*lowered_, name_, caps_v2_);
+}
+
+namespace {
+
+// Shared fail-closed StableHLO custom_call validator enforced BOTH before
+// Mode-2 serialization AND before StableHLO fallback lowering on cache load.
+// Allows ONLY the 17 deterministic HostLinalg LAPACK targets plus the exact
+// built-in pure custom calls handled by LowerCustomCall (metal_lowering.cc).
+absl::Status ValidateStablehloCustomCalls(mlir::ModuleOp module,
+                                          bool require_host_linalg,
+                                          int64_t* out_host_linalg_ops) {
+  static const auto* kHostLinalgCustomTargets =
+      new absl::flat_hash_set<absl::string_view>{
+          "Qr",
+          "lapack_sgeqrf_ffi",
+          "lapack_cgeqrf_ffi",
+          "ProductOfElementaryHouseholderReflectors",
+          "lapack_sorgqr_ffi",
+          "lapack_cungqr_ffi",
+          "metaljax_eigh",
+          "metaljax_svd",
+          "metaljax_eig",
+          "metaljax_lu",
+          "metaljax_schur",
+          "metaljax_hessenberg",
+          "metaljax_tridiagonal",
+          "metaljax_triangular_solve",
+          "metaljax_tridiagonal_solve",
+      };
+  static const auto* kPureBuiltinCustomTargets =
+      new absl::flat_hash_set<absl::string_view>{
+          "ApproxTopK",
+          "LayoutConstraint",
+          "Sharding",
+          "annotate_device_placement",
+          "dce_sink",
+          "shape_assertion",
+          "metal_threefry2x32_ffi",
+          "metaljax_evo_trunk_grad_bwd",
+          "metaljax_evo_trunk_grad_fwd",
+          "metaljax_evo_trunk_release_tape",
+          "metaljax_evo_trunk_t0_fwd",
+          "metaljax_flash_ipa_bwd",
+          "metaljax_flash_ipa_fused_ln_bwd",
+          "metaljax_flash_ipa_fused_ln_fwd",
+          "metaljax_flash_ipa_fwd",
+          "metaljax_flash_ipa_pair_ln_bias_bwd",
+          "metaljax_flash_ipa_pair_ln_bias_fwd",
+          "metaljax_flash_tri_attn_batched_bwd",
+          "metaljax_flash_tri_attn_batched_fwd",
+          "metaljax_flash_tri_attn_bwd",
+          "metaljax_flash_tri_attn_fwd",
+          "metaljax_flash_tri_attn_kv_only_fwd",
+          "metaljax_flash_tri_attn_kv_only_fwd_nosave",
+          "metaljax_flash_tri_attn_qkv_fg_bwd",
+          "metaljax_flash_tri_attn_qkvg_batched_bwd",
+          "metaljax_flash_tri_attn_qkvg_batched_fwd",
+          "metaljax_flash_tri_attn_qkvg_bwd",
+          "metaljax_flash_tri_attn_qkvg_fwd",
+          "metaljax_fused_drop_res_add_bwd",
+          "metaljax_fused_drop_res_add_fwd",
+          "metaljax_fused_drop_res_add_ln_bwd",
+          "metaljax_fused_drop_res_add_ln_fwd",
+          "metaljax_fused_gate_drop_res_add_bwd",
+          "metaljax_fused_gate_drop_res_add_fwd",
+          "metaljax_fused_gate_drop_res_add_ln_bwd",
+          "metaljax_fused_gate_drop_res_add_ln_fwd",
+          "metaljax_fused_res_ln_bwd",
+          "metaljax_fused_res_ln_fwd",
+          "metaljax_haiku_ln_bwd",
+          "metaljax_haiku_ln_fwd",
+          "metaljax_pack_evo_rng_keys",
+          "metaljax_pair_transition_addres_bwd",
+          "metaljax_pair_transition_addres_fwd",
+          "metaljax_pair_transition_bwd",
+          "metaljax_pair_transition_fwd",
+          "metaljax_pair_transition_res_bwd",
+          "metaljax_pair_transition_res_fwd",
+          "metaljax_struct_module_bwd",
+          "metaljax_struct_module_fwd",
+          "metaljax_template_pair_stack_bwd",
+          "metaljax_template_pair_stack_fwd",
+          "metaljax_tri_mul_in_bwd",
+          "metaljax_tri_mul_in_fwd",
+          "metaljax_tri_mul_out_bwd",
+          "metaljax_tri_mul_out_fwd",
+          "metaljax_tri_mul_pg4_in_bwd",
+          "metaljax_tri_mul_pg4_in_fwd",
+          "metaljax_tri_mul_pg4_ln_in_bwd",
+          "metaljax_tri_mul_pg4_ln_in_fwd",
+          "metaljax_tri_mul_pg4_ln_out_bwd",
+          "metaljax_tri_mul_pg4_ln_out_fwd",
+          "metaljax_tri_mul_pg4_out_bwd",
+          "metaljax_tri_mul_pg4_out_fwd",
+          "metaljax_tri_mul_v2_in_bwd",
+          "metaljax_tri_mul_v2_in_fwd",
+          "metaljax_tri_mul_v2_in_fwd_nosave",
+          "metaljax_tri_mul_v2_out_bwd",
+          "metaljax_tri_mul_v2_out_fwd",
+          "metaljax_tri_mul_v2_out_fwd_nosave",
+      };
+
+  int64_t host_linalg_ops = 0;
+  std::string reject_reason;
+  module.walk([&](mlir::Operation* op) -> mlir::WalkResult {
+    const llvm::StringRef op_name = op->getName().getStringRef();
+    if (op_name == "stablehlo.cholesky" ||
+        op_name == "stablehlo.triangular_solve") {
+      ++host_linalg_ops;
+      return mlir::WalkResult::advance();
+    }
+    if (op_name != "stablehlo.custom_call") {
+      return mlir::WalkResult::advance();
+    }
+    auto target_attr = op->getAttrOfType<mlir::StringAttr>("call_target_name");
+    if (!target_attr || target_attr.getValue().empty()) {
+      reject_reason =
+          "metal_lowercache: cannot serialize/load unnamed or empty "
+          "stablehlo.custom_call";
+      return mlir::WalkResult::interrupt();
+    }
+    const llvm::StringRef target_ref = target_attr.getValue();
+    const absl::string_view target(target_ref.data(), target_ref.size());
+    if (target == "metaljax_callback") {
+      reject_reason =
+          "metal_lowercache: cannot serialize/load executable containing "
+          "metaljax_callback";
+      return mlir::WalkResult::interrupt();
+    }
+    if (kHostLinalgCustomTargets->contains(target)) {
+      ++host_linalg_ops;
+      return mlir::WalkResult::advance();
+    }
+    if (kPureBuiltinCustomTargets->contains(target)) {
+      return mlir::WalkResult::advance();
+    }
+    reject_reason = absl::StrCat(
+        "metal_lowercache: unclassified stablehlo.custom_call target '",
+        target, "'");
+    return mlir::WalkResult::interrupt();
+  });
+  if (!reject_reason.empty()) {
+    return absl::UnimplementedError(reject_reason);
+  }
+  if (require_host_linalg && host_linalg_ops == 0) {
+    return absl::UnimplementedError(
+        "metal_lowercache: cannot serialize executable containing unrecognized "
+        "kHostCall");
+  }
+  if (out_host_linalg_ops) *out_host_linalg_ops = host_linalg_ops;
+  return absl::OkStatus();
+}
+
+absl::Status ValidateStablehloBytecodeForLowerCache(
+    absl::string_view stablehlo) {
+  mlir::MLIRContext context;
+  absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> module =
+      xla::ParseMlirModuleString(stablehlo, context);
+  if (!module.ok()) {
+    return absl::UnimplementedError(absl::StrCat(
+        "metal_lowercache: cannot verify StableHLO custom calls: ",
+        module.status().message()));
+  }
+  return ValidateStablehloCustomCalls(**module, /*require_host_linalg=*/false,
+                                      /*out_host_linalg_ops=*/nullptr);
+}
+
+const bool kLowerCacheValidatorRegistered = [] {
+  RegisterStablehloValidatorForLowerCache(
+      &ValidateStablehloBytecodeForLowerCache);
+  return true;
+}();
+
+}  // namespace
+
+absl::StatusOr<LoweredProgram> RebuildLoweredFromStablehlo(
+    absl::string_view stablehlo) {
+  (void)kLowerCacheValidatorRegistered;
+  BindThread();
+  std::unique_lock<std::recursive_mutex> submission = SubmissionLock();
+  mlir::MLIRContext context;
+  ASSIGN_OR_RETURN(mlir::OwningOpRef<mlir::ModuleOp> module,
+                   xla::ParseMlirModuleString(stablehlo, context));
+  RETURN_IF_ERROR(ValidateStablehloCustomCalls(
+      *module, /*require_host_linalg=*/false, /*out_host_linalg_ops=*/nullptr));
+  return LowerModule(*module);
+}
+
+absl::StatusOr<std::string> SerializeMetalExecutableFromLowered(
+    const LoweredProgram& lowered, absl::string_view name, uint64_t caps_v2) {
+  (void)kLowerCacheValidatorRegistered;
+  BindThread();
+  std::unique_lock<std::recursive_mutex> submission = SubmissionLock();
+  // Recursively inspect lowered.program before touching Mode 2 StableHLO.
+  bool has_host_call = false;
+  if (lowered.program != nullptr) {
+    std::map<int, int64_t> counts;
+    lowered.program->tally(counts);
+    if (counts.count(kMslScan) && counts[kMslScan] > 0) {
+      return absl::UnimplementedError(
+          "metal_lowercache: cannot serialize executable containing kMslScan");
+    }
+    has_host_call = (counts.count(kHostCall) && counts[kHostCall] > 0) ||
+                    lowered.program->has_host();
+  }
+  bool has_fusable_patterns = true;
+  if (!lowered.stablehlo.empty()) {
+    mlir::MLIRContext context;
+    absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> module =
+        xla::ParseMlirModuleString(lowered.stablehlo, context);
+    if (!module.ok()) {
+      return absl::UnimplementedError(absl::StrCat(
+          "metal_lowercache: cannot verify StableHLO before serialization: ",
+          module.status().message()));
+    }
+    int64_t host_linalg_ops = 0;
+    RETURN_IF_ERROR(ValidateStablehloCustomCalls(
+        **module, /*require_host_linalg=*/has_host_call, &host_linalg_ops));
+    if (has_host_call) {
+      if (kLowerCacheTrace) {
+        std::fprintf(
+            stderr,
+            "[metal-lowercache] mode2_allow_host_linalg name=%s ops=%lld\n",
+            std::string(name).c_str(),
+            static_cast<long long>(host_linalg_ops));
+        std::fflush(stderr);
+      }
+      return SerializeMetalExecutableMode2AllowHostLinalg(lowered, name,
+                                                          caps_v2);
+    }
+    has_fusable_patterns = ModuleHasFusablePatterns(**module);
+  } else if (has_host_call) {
+    return absl::UnimplementedError(
+        "metal_lowercache: cannot serialize executable containing kHostCall "
+        "without StableHLO bytecode");
+  }
+  if (!has_host_call && !has_fusable_patterns && lowered.program != nullptr &&
+      lowered.packs.empty() && lowered.pack_args.empty()) {
+    auto snap = SnapshotProgramToSerializable(*lowered.program);
+    if (snap.ok()) {
+      auto mode1_bytes =
+          SerializeMetalExecutableMode1Fused(lowered, name, caps_v2, *snap);
+      if (mode1_bytes.ok()) {
+        if (kLowerCacheTrace) {
+          std::fprintf(stderr,
+                       "[metal-lowercache] mode1_fused name=%s ops=%zu\n",
+                       std::string(name).c_str(), snap->ops.size());
+          std::fflush(stderr);
+        }
+        return mode1_bytes;
+      }
+      if (kLowerCacheTrace) {
+        std::fprintf(
+            stderr,
+            "[metal-lowercache] mode1_serialize_declined name=%s reason=%s\n",
+            std::string(name).c_str(),
+            std::string(mode1_bytes.status().message()).c_str());
+        std::fflush(stderr);
+      }
+    } else if (kLowerCacheTrace) {
+      std::fprintf(
+          stderr,
+          "[metal-lowercache] mode1_snapshot_declined name=%s reason=%s\n",
+          std::string(name).c_str(), std::string(snap.status().message()).c_str());
+      std::fflush(stderr);
+    }
+  }
+  return SerializeMetalExecutableImpl(lowered, name, caps_v2,
+                                      /*optional_tape=*/nullptr);
+}
+
+int64_t MetalExecutableLowerModuleFusedCallCount() {
+  return g_lower_module_fused_calls.load(std::memory_order_relaxed);
+}
+
+void ResetMetalExecutableLowerModuleFusedCallCount() {
+  g_lower_module_fused_calls.store(0, std::memory_order_relaxed);
 }
 
 }  // namespace metaljax

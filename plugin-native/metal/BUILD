@@ -168,12 +168,35 @@ cc_library(
 )
 
 cc_library(
+    name = "metal_lowercache",
+    srcs = ["metal_lowercache.cc"],
+    hdrs = ["metal_lowercache.h"],
+    local_defines = _UNQUALIFIED_STATUS_MACROS,
+    deps = [
+        ":metal_dtypes",
+        ":metal_lowering",
+        ":metal_names",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
+        "//runtime",
+        "@mlx",
+        "@tsl//tsl/platform:fingerprint",
+    ],
+)
+
+cc_library(
     name = "metal_executable",
     srcs = ["metal_executable.cc"],
     hdrs = ["metal_executable.h"],
     local_defines = _UNQUALIFIED_STATUS_MACROS,
     deps = [
         ":metal_buffer",
+        ":metal_lowercache",
         ":metal_lowering",
         ":metal_names",
         ":metal_recognize",
@@ -213,6 +236,7 @@ cc_library(
         ":metal_buffer",
         ":metal_dtypes",
         ":metal_executable",
+        ":metal_lowercache",
         ":metal_lowering",
         ":metal_names",
         ":metal_stream",

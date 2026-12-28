@@ -46,7 +46,11 @@
 //     cached pages could lose data.
 
 #include "program.h"
+#include "m8_hooks.h"
+#include "m9_hooks.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -82,7 +86,104 @@ bool g_squeezed = false;         // ...and the harder one the flush asks
 uint64_t g_throttle_ns = 0;      // the ingest pacer's deadline (see below)
 uint64_t g_reclaim_ns = 0;       // when the ladder last reclaimed
 uint64_t g_sweep_ns = 0;         // ...and last swept the page cache
+uint64_t g_auto_refresh_ns = 0;  // M8-1: last dynamic auto-governor refresh
+constexpr uint64_t kAutoRefreshMinIntervalNs = 500ull * 1000 * 1000;
 double g_page = 16384.0;
+
+// M8-1: race-free atomic mirrors for dynamically refreshed budget/thresholds.
+std::atomic<int64_t> g_sync_gov_budget{0};
+std::atomic<int64_t> g_sync_flush_fp{0};
+std::atomic<int64_t> g_sync_flush_clear{0};
+std::atomic<bool> g_auto_budget_owned{false};
+std::atomic<bool> g_auto_fp_owned{false};
+std::atomic<bool> g_auto_clear_owned{false};
+
+int64_t mul_pct_i64(int64_t v, int64_t pct) {
+  if (v <= 0 || pct <= 0) return 0;
+  return (v / 100LL) * pct + ((v % 100LL) * pct) / 100LL;
+}
+
+bool is_truthy_env(const char* s) {
+  if (!s || !*s) return false;
+  return std::strcmp(s, "1") == 0 || std::strcmp(s, "true") == 0 ||
+         std::strcmp(s, "TRUE") == 0 || std::strcmp(s, "on") == 0 ||
+         std::strcmp(s, "ON") == 0 || std::strcmp(s, "yes") == 0 ||
+         std::strcmp(s, "YES") == 0;
+}
+
+bool auto_budget_enabled() {
+  return is_truthy_env(std::getenv("METALJAX_MEM_BUDGET_AUTO"));
+}
+
+std::string trim_ascii(const std::string& in) {
+  size_t a = 0;
+  while (a < in.size() && (in[a] == ' ' || in[a] == '\t')) ++a;
+  size_t b = in.size();
+  while (b > a && (in[b - 1] == ' ' || in[b - 1] == '\t')) --b;
+  return in.substr(a, b - a);
+}
+
+// Honors the caller's `_TC2_METAL_AUTO_FLUSH_ENV` convention: either bare truthy
+// ("1"/"true"/...) or comma-separated `KEY=VALUE` markers matching the current
+// env value (so explicit user overrides of KEY still win).
+bool env_key_is_auto_flush_managed(const char* key) {
+  const char* raw = std::getenv("_TC2_METAL_AUTO_FLUSH_ENV");
+  if (!raw || !*raw) return false;
+  if (is_truthy_env(raw)) return true;
+  const std::string target(key);
+  const std::string prefix = target + "=";
+  const char* cur_val = std::getenv(key);
+  const std::string cur = cur_val ? std::string(cur_val) : std::string();
+  const std::string s(raw);
+  size_t pos = 0;
+  while (pos <= s.size()) {
+    const size_t comma = s.find(',', pos);
+    const std::string tok = trim_ascii(
+        comma == std::string::npos ? s.substr(pos) : s.substr(pos, comma - pos));
+    if (tok == target) return true;
+    if (tok.size() > prefix.size() &&
+        tok.compare(0, prefix.size(), prefix) == 0) {
+      if (tok.substr(prefix.size()) == cur) return true;
+    }
+    if (comma == std::string::npos) break;
+    pos = comma + 1;
+  }
+  return false;
+}
+
+int64_t parse_env_pos_mb(const char* name) {
+  const char* s = std::getenv(name);
+  if (!s || !*s) return -1;
+  char* end = nullptr;
+  const long long v = std::strtoll(s, &end, 10);
+  if (end == s || *end != '\0' || v <= 0) return -1;
+  return static_cast<int64_t>(v);
+}
+
+bool env_is_set(const char* name) {
+  const char* s = std::getenv(name);
+  return s != nullptr && *s != '\0';
+}
+
+bool m6_flush_unlock_enabled() {
+  const char* s = std::getenv("TC2_METAL_M6_FLUSH_UNLOCK");
+  if (!s || !*s) return true;
+  return !(std::strcmp(s, "0") == 0 || std::strcmp(s, "false") == 0 ||
+           std::strcmp(s, "FALSE") == 0 || std::strcmp(s, "off") == 0 ||
+           std::strcmp(s, "OFF") == 0 || std::strcmp(s, "no") == 0 ||
+           std::strcmp(s, "NO") == 0);
+}
+
+int64_t reclaimable_effective_free(const MemSample& s) {
+  // Include a conservative half of external (file-backed) and purgeable pages
+  // so warm macOS page cache does not falsely trip emergency squeeze flushes
+  // while keeping genuine exhaustion caught. (Raw vm_statistics64 does not
+  // separate clean vs dirty external pages, so only half is credited.)
+  const int64_t free_pos = (s.free > 0) ? s.free : 0;
+  const int64_t file_half = (s.file > 0) ? (s.file / 2) : 0;
+  const int64_t purge_half = (s.purgeable > 0) ? (s.purgeable / 2) : 0;
+  return free_pos + file_half + purge_half;
+}
 
 uint64_t now_ns() {
   return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
@@ -199,6 +300,72 @@ void configure_governor(bool on, int64_t budget_bytes, int64_t sys_bytes,
   g_gov.advise_min = advise_min_bytes;
   g_gov.sweep_min = sweep_min_bytes;
   g_gov.throttle_bps = throttle_kbps * 1024;
+  if (on && m6_flush_unlock_enabled()) {
+    const int64_t mem = machine_memory();
+    const int64_t mem_mb = mem > 0 ? (mem >> 20) : 131072;
+    // On >= 96 GiB Macs (when not user-overridden), cap default process budget
+    // at 23/32 (~71.875%) of hw.memsize: 92 GiB (94208 MiB) on 128 GiB and
+    // 69 GiB on 96 GiB. Smaller Macs (<= 64 GiB) keep caller defaults.
+    if (!env_is_set("METALJAX_MEM_BUDGET_MB") && mem_mb >= 98304 &&
+        g_gov.budget > 0) {
+      const int64_t m6_budget = ((mem_mb * 23) / 32) << 20;
+      g_gov.budget = std::min(g_gov.budget, m6_budget);
+    }
+    // On >= 96 GiB Macs (when not user-overridden), use a 4 GiB soft free-list
+    // floor; <= 64 GiB Macs already default to <= 4 GiB (mem_mb / 16).
+    if (!env_is_set("METALJAX_MEM_FREE_FLOOR_MB") && mem_mb >= 98304) {
+      g_gov.free_floor = 4096LL << 20;
+    }
+    // Scale MLX flush-point trim thresholds dynamically with the effective
+    // budget (M9-1: 94% footprint ceiling to unlock tape planning / 72% clear
+    // to trim stale intermediate bloat while retaining warm tape pool —
+    // empirical sweep showed 90% clear / skip-trim added +380..+730 ms
+    // gpu_idle_ms from bloated MLX BufferCache; legacy M9=0: 90% / 75%).
+    // Explicit non-auto env vars always win.
+    if (g_gov.budget > 0) {
+      const bool m9_gov = M9UniversalGovEnvEnabled();
+      const bool fp_set = env_is_set("METALJAX_FLUSH_FOOTPRINT_MB");
+      const bool clear_set = env_is_set("METALJAX_FLUSH_CLEAR_MB");
+      const bool fp_auto = fp_set && env_key_is_auto_flush_managed(
+                                         "METALJAX_FLUSH_FOOTPRINT_MB");
+      const bool clear_auto = clear_set && env_key_is_auto_flush_managed(
+                                               "METALJAX_FLUSH_CLEAR_MB");
+      if (!fp_set || (m9_gov && fp_auto)) {
+        g_cfg.flush_footprint_bytes =
+            mul_pct_i64(g_gov.budget, m9_gov ? 94LL : 90LL);
+      }
+      if (!clear_set || (m9_gov && clear_auto)) {
+        g_cfg.flush_clear_bytes =
+            mul_pct_i64(g_gov.budget, m9_gov ? 72LL : 75LL);
+      }
+    }
+  }
+  std::lock_guard<std::mutex> lock(g_mu);
+  g_auto_refresh_ns = 0;
+  g_sync_gov_budget.store(g_gov.budget, std::memory_order_release);
+  g_sync_flush_fp.store(g_cfg.flush_footprint_bytes, std::memory_order_release);
+  g_sync_flush_clear.store(g_cfg.flush_clear_bytes, std::memory_order_release);
+  g_auto_budget_owned.store(false, std::memory_order_release);
+  g_auto_fp_owned.store(false, std::memory_order_release);
+  g_auto_clear_owned.store(false, std::memory_order_release);
+}
+
+int64_t CurrentGovBudget() {
+  return g_auto_budget_owned.load(std::memory_order_acquire)
+             ? g_sync_gov_budget.load(std::memory_order_acquire)
+             : g_gov.budget;
+}
+
+int64_t CurrentFlushFootprintBytes() {
+  return g_auto_fp_owned.load(std::memory_order_acquire)
+             ? g_sync_flush_fp.load(std::memory_order_acquire)
+             : g_cfg.flush_footprint_bytes;
+}
+
+int64_t CurrentFlushClearBytes() {
+  return g_auto_clear_owned.load(std::memory_order_acquire)
+             ? g_sync_flush_clear.load(std::memory_order_acquire)
+             : g_cfg.flush_clear_bytes;
 }
 
 // --------------------------------------------------------------------------
@@ -637,10 +804,11 @@ void narrate_reclaim(const std::string& why, const HardReclaim& r) {
 
 // The hard lines. `want` is what the caller is about to make resident.
 bool over_hard_line(const MemSample& s, int64_t want, std::string* why) {
-  if (g_gov.budget > 0 && s.footprint > 0 && s.footprint + want > g_gov.budget) {
+  const int64_t budget = CurrentGovBudget();
+  if (budget > 0 && s.footprint > 0 && s.footprint + want > budget) {
     if (why)
       *why = "this process would hold " + gb(s.footprint + want) +
-             " GB, over the " + gb(g_gov.budget) +
+             " GB, over the " + gb(budget) +
              " GB METALJAX_MEM_BUDGET_MB budget";
     return true;
   }
@@ -674,8 +842,17 @@ bool under_pressure(const MemSample& s, int64_t want) {
 // trouble. So the pool goes back only when the free list is genuinely
 // scraping -- a quarter of the floor -- or when the kernel itself says so.
 bool being_squeezed(const MemSample& s) {
-  if (g_gov.free_floor > 0 && s.free < g_gov.free_floor / 4) return true;
-  return s.pressure > 1;
+  if (s.pressure > 1) return true;
+  if (g_gov.sys_ceiling > 0 && s.claimed >= g_gov.sys_ceiling) return true;
+  if (g_gov.free_floor > 0) {
+    // Raw-free emergency guard: even when file-backed cache is large, a
+    // near-zero raw free list (< min(256 MiB, free_floor/8)) triggers squeeze.
+    const int64_t raw_emergency =
+        std::min<int64_t>(256LL << 20, g_gov.free_floor / 8);
+    if (s.free < raw_emergency) return true;
+    if (reclaimable_effective_free(s) < g_gov.free_floor / 4) return true;
+  }
+  return false;
 }
 
 // Pace the caller so the reclaimer keeps up. The rate is CUMULATIVE, exactly
@@ -794,6 +971,7 @@ void governor_admit(int64_t want, MemWhere where) {
   const uint64_t t_hard = now_ns();
   const int64_t cleared0 = g_stats.mem_cleared_bytes;
   narrate_reclaim("hard line", reclaim_hard(/*collect=*/true));
+  RefreshAutoGovernorBudget();
   s = governor_sample(/*force=*/true);
   if (!over_hard_line(s, want, &why)) {
     g_stats.mem_degrades++;
@@ -839,6 +1017,7 @@ void governor_admit(int64_t want, MemWhere where) {
     if (r.cache_settled >= (1LL << 20))
       narrate_reclaim("stall tick " + std::to_string(ticks), r);
     g_stats.mem_stall_ns += static_cast<int64_t>(now_ns() - t_tick);
+    RefreshAutoGovernorBudget();
     s = governor_sample(/*force=*/true);
     if (!over_hard_line(s, want, &why)) {
       g_stats.mem_stalls++;
@@ -870,6 +1049,72 @@ void governor_admit(int64_t want, MemWhere where) {
       " GB in MLX's buffer cache, " + gb(other) + " GB other). "
       "Raise METALJAX_MEM_BUDGET_MB / METALJAX_MEM_SYS_MB to allow more "
       "(at the risk of paging the machine), or run a smaller model.");
+}
+
+void RefreshAutoGovernorBudget() {
+  if (!g_gov.on) return;
+  if (!auto_budget_enabled()) return;
+
+  std::lock_guard<std::mutex> lock(g_mu);
+  const uint64_t now = now_ns();
+  if (g_auto_refresh_ns != 0 &&
+      now - g_auto_refresh_ns < kAutoRefreshMinIntervalNs) {
+    return;
+  }
+  g_auto_refresh_ns = now;
+
+  const MemSample s = read_machine();
+  g_sample = s;
+  g_last_ns = s.stamp_ns;
+  g_pressured = under_pressure(s, 0);
+  g_squeezed = being_squeezed(s);
+
+  if (s.total <= 0 || s.claimed < 0 || s.footprint < 0) return;
+
+  const int64_t total_cap = (s.total / 100LL) * 85LL;  // <= 0.85 * total_ram
+  int64_t ceiling = total_cap;
+  const int64_t env_ceiling_mb = parse_env_pos_mb("METALJAX_MEM_CEILING_MB");
+  if (env_ceiling_mb > 0) {
+    constexpr int64_t kMaxMb = (1LL << 42);
+    const int64_t clamped_mb = std::min(env_ceiling_mb, kMaxMb);
+    ceiling = std::min(ceiling, clamped_mb << 20);
+  }
+  if (g_gov.sys_ceiling > 0) {
+    ceiling = std::min(ceiling, g_gov.sys_ceiling);
+  }
+
+  const int64_t other_claimed =
+      (s.claimed > s.footprint) ? (s.claimed - s.footprint) : 0;
+  int64_t headroom = (ceiling > other_claimed) ? (ceiling - other_claimed) : 0;
+  if (s.pressure >= 4) {
+    const int64_t reserve = std::max<int64_t>(0, g_gov.free_floor);
+    const int64_t free_pos = (s.free > 0) ? s.free : 0;
+    const int64_t purge_half = (s.purgeable > 0) ? (s.purgeable / 2) : 0;
+    const int64_t crit = std::max<int64_t>(0, free_pos + purge_half - reserve);
+    headroom = std::min(headroom, crit);
+  } else if (s.pressure == 2) {
+    headroom = (headroom / 5LL) * 4LL;
+  }
+
+  constexpr int64_t kMinBudgetBytes = 512LL << 20;
+  const int64_t new_budget =
+      std::min(ceiling, std::max<int64_t>(kMinBudgetBytes, headroom));
+  g_sync_gov_budget.store(new_budget, std::memory_order_release);
+  g_auto_budget_owned.store(true, std::memory_order_release);
+
+  const bool m9_gov = M9UniversalGovEnvEnabled();
+  if (!env_is_set("METALJAX_FLUSH_FOOTPRINT_MB") ||
+      env_key_is_auto_flush_managed("METALJAX_FLUSH_FOOTPRINT_MB")) {
+    g_sync_flush_fp.store(mul_pct_i64(new_budget, m9_gov ? 94LL : 90LL),
+                          std::memory_order_release);
+    g_auto_fp_owned.store(true, std::memory_order_release);
+  }
+  if (!env_is_set("METALJAX_FLUSH_CLEAR_MB") ||
+      env_key_is_auto_flush_managed("METALJAX_FLUSH_CLEAR_MB")) {
+    g_sync_flush_clear.store(mul_pct_i64(new_budget, m9_gov ? 72LL : 75LL),
+                             std::memory_order_release);
+    g_auto_clear_owned.store(true, std::memory_order_release);
+  }
 }
 
 }  // namespace metaljax

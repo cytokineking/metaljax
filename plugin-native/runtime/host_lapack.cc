@@ -38,6 +38,8 @@
 // that is about to be factorized in O(n^3).
 
 #include "host_lapack.h"
+#include "m10_hooks.h"
+#include "mlx_metal_encoder.h"
 
 #include <Accelerate/Accelerate.h>
 
@@ -47,6 +49,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -1128,6 +1131,372 @@ std::vector<mx::array> Run(const HostLinalgCall& call, mx::Dtype compute,
   return Finish(outs);
 }
 
+// --------------------------------------------------------------------------
+// M10-5: 1-dispatch Metal 4x4 symmetric cyclic Jacobi eigh (eliminates
+// full-trunk CPU c.eval() pipeline drains for Kabsch alignment matrices).
+// --------------------------------------------------------------------------
+
+struct Eigh4x4Params {
+  uint32_t batch;
+  uint32_t lower;
+};
+
+const std::string& GetEigh4x4MslSource() {
+  static const std::string src = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+
+struct Eigh4x4Params {
+  uint batch;
+  uint lower;
+};
+
+inline float ldexp_exact_bits(float x, int shift) {
+  uint u = as_type<uint>(x);
+  uint sign = u & 0x80000000u;
+  uint mag = u & 0x7FFFFFFFu;
+  if (mag == 0u) return x;
+  int bexp = int(mag >> 23);
+  uint mant = mag & 0x007FFFFFu;
+  if (bexp == 0) {
+    // Normalize IEEE 754 binary32 subnormal from raw bits (immune to Metal FTZ).
+    int e = -126;
+    while ((mag & 0x00800000u) == 0u) {
+      mag <<= 1;
+      --e;
+    }
+    mant = mag & 0x007FFFFFu;
+    bexp = e + 127;
+  }
+  int new_bexp = bexp + shift;
+  if (new_bexp >= 255) return as_type<float>(sign | 0x7F800000u);
+  if (new_bexp > 0) {
+    return as_type<float>(sign | (uint(new_bexp) << 23) | mant);
+  }
+  // Subnormal or underflow to signed zero.
+  int rshift = 1 - new_bexp;
+  if (rshift >= 24) return as_type<float>(sign);
+  uint full_mant = 0x00800000u | mant;
+  uint round_bit = 1u << uint(rshift - 1);
+  uint sub_mant = (full_mant + round_bit) >> uint(rshift);
+  if (sub_mant >= 0x00800000u) {
+    return as_type<float>(sign | 0x00800000u);
+  }
+  return as_type<float>(sign | sub_mant);
+}
+
+inline int float_unbiased_exp_bits(uint mag) {
+  int bexp = int(mag >> 23);
+  if (bexp != 0) return bexp - 127;
+  int e = -126;
+  while ((mag & 0x00800000u) == 0u) {
+    mag <<= 1;
+    --e;
+  }
+  return e;
+}
+
+// FTZ-immune total-order key for finite IEEE 754 binary32 values (ensures
+// subnormal eigenvalues sort in exact ascending order on Metal).
+inline uint float_order_key(float x) {
+  uint u = as_type<uint>(x);
+  return (u & 0x80000000u) ? (~u) : (u | 0x80000000u);
+}
+
+kernel void eigh_sym_4x4_f32(
+    const device float* a_in   [[buffer(0)]],
+    device float* v_out        [[buffer(1)]],
+    device float* w_out        [[buffer(2)]],
+    constant Eigh4x4Params& p  [[buffer(3)]],
+    uint gid                   [[thread_position_in_grid]]) {
+  if (gid >= p.batch) return;
+  const ulong a_base = ulong(gid) * 16ul;
+  const ulong w_base = ulong(gid) * 4ul;
+
+  // Match metaljax_eigh non-finite guard: check all 16 entries of input.
+  bool finite = true;
+  float raw[16];
+  for (uint k = 0; k < 16; ++k) {
+    float x = a_in[a_base + k];
+    raw[k] = x;
+    if (!isfinite(x)) finite = false;
+  }
+  if (!finite) {
+    const float qnan = NAN;
+    for (uint k = 0; k < 16; ++k) v_out[a_base + k] = qnan;
+    for (uint k = 0; k < 4; ++k) w_out[w_base + k] = qnan;
+    return;
+  }
+
+  float a[4][4];
+  uint max_bits = 0u;
+  bool all_zero_offdiag = true;
+  for (int i = 0; i < 4; ++i) {
+    for (int j = 0; j < 4; ++j) {
+      int si = i, sj = j;
+      if (p.lower != 0u) {
+        if (sj > si) { int tmp = si; si = sj; sj = tmp; }
+      } else {
+        if (si > sj) { int tmp = si; si = sj; sj = tmp; }
+      }
+      float val = raw[si * 4 + sj];
+      a[i][j] = val;
+      uint mag = as_type<uint>(val) & 0x7FFFFFFFu;
+      if (mag > max_bits) max_bits = mag;
+      if (i != j && mag != 0u) all_zero_offdiag = false;
+    }
+  }
+
+  // Identity eigenvectors for zero or already-diagonal matrices (preserves
+  // arbitrary wide-dynamic-range and subnormal diagonal eigenvalues exactly).
+  float v[4][4];
+  for (int i = 0; i < 4; ++i) {
+    for (int j = 0; j < 4; ++j) {
+      v[i][j] = (i == j) ? 1.0f : 0.0f;
+    }
+  }
+
+  if (max_bits == 0u || all_zero_offdiag) {
+    float w_diag[4];
+    for (int i = 0; i < 4; ++i) w_diag[i] = a[i][i];
+    for (int i = 0; i < 3; ++i) {
+      int best = i;
+      for (int j = i + 1; j < 4; ++j) {
+        if (float_order_key(w_diag[j]) < float_order_key(w_diag[best])) best = j;
+      }
+      if (best != i) {
+        float tw = w_diag[i]; w_diag[i] = w_diag[best]; w_diag[best] = tw;
+        for (int r_i = 0; r_i < 4; ++r_i) {
+          float tv = v[r_i][i];
+          v[r_i][i] = v[r_i][best];
+          v[r_i][best] = tv;
+        }
+      }
+    }
+    for (int i = 0; i < 4; ++i) {
+      w_out[w_base + i] = w_diag[i];
+      for (int j = 0; j < 4; ++j) {
+        v_out[a_base + i * 4 + j] = v[i][j];
+      }
+    }
+    return;
+  }
+
+  // Bounded power-of-two bit-exact scaling: keep max exponent within [-55, 55]
+  // so tau^2 never overflows while preserving wide-dynamic-range eigenvalues
+  // (e.g. diag(-2^126, -1, 2^-25, -2^-25)) and all-subnormal inputs under FTZ.
+  const int exp_max = float_unbiased_exp_bits(max_bits);
+  int shift = 0;
+  if (exp_max > 55) {
+    shift = 55 - exp_max;
+  } else if (exp_max < -55) {
+    shift = -exp_max;
+  }
+  if (shift != 0) {
+    for (int i = 0; i < 4; ++i) {
+      for (int j = 0; j < 4; ++j) {
+        a[i][j] = ldexp_exact_bits(a[i][j], shift);
+      }
+    }
+  }
+
+  // Exact FP32 cyclic Jacobi (Rutishauser formulation, up to 16 sweeps).
+  const int pp_list[6] = {0, 0, 0, 1, 1, 2};
+  const int qq_list[6] = {1, 2, 3, 2, 3, 3};
+  for (int sweep = 0; sweep < 16; ++sweep) {
+    bool rotated = false;
+    for (int idx = 0; idx < 6; ++idx) {
+      const int p_i = pp_list[idx];
+      const int q_i = qq_list[idx];
+      const float apq = a[p_i][q_i];
+      const float app = a[p_i][p_i];
+      const float aqq = a[q_i][q_i];
+      const float abs_apq = fabs(apq);
+      if (abs_apq == 0.0f) continue;
+      const float diag_sum = fabs(app) + fabs(aqq);
+      if (diag_sum > 0.0f && abs_apq <= 1e-8f * diag_sum) continue;
+
+      rotated = true;
+      const float tau = (aqq - app) / (2.0f * apq);
+      float t;
+      if (fabs(tau) > 1e16f) {
+        t = 0.5f / tau;
+      } else {
+        const float r = metal::precise::sqrt(1.0f + tau * tau);
+        t = (tau >= 0.0f) ? (1.0f / (tau + r)) : (-1.0f / (-tau + r));
+      }
+      const float c = metal::precise::rsqrt(1.0f + t * t);
+      const float s = t * c;
+      const float h = t * apq;
+
+      a[p_i][p_i] = app - h;
+      a[q_i][q_i] = aqq + h;
+      a[p_i][q_i] = 0.0f;
+      a[q_i][p_i] = 0.0f;
+
+      for (int r_i = 0; r_i < 4; ++r_i) {
+        if (r_i == p_i || r_i == q_i) continue;
+        const float arp = a[r_i][p_i];
+        const float arq = a[r_i][q_i];
+        const float np = c * arp - s * arq;
+        const float nq = s * arp + c * arq;
+        a[r_i][p_i] = np;
+        a[p_i][r_i] = np;
+        a[r_i][q_i] = nq;
+        a[q_i][r_i] = nq;
+      }
+      for (int r_i = 0; r_i < 4; ++r_i) {
+        const float vrp = v[r_i][p_i];
+        const float vrq = v[r_i][q_i];
+        v[r_i][p_i] = c * vrp - s * vrq;
+        v[r_i][q_i] = s * vrp + c * vrq;
+      }
+    }
+    if (!rotated) break;
+  }
+
+  // Deterministic ascending eigenvalue sort (matching LAPACK ssyevd_).
+  float w[4];
+  for (int i = 0; i < 4; ++i) {
+    w[i] = (shift != 0) ? ldexp_exact_bits(a[i][i], -shift) : a[i][i];
+  }
+  for (int i = 0; i < 3; ++i) {
+    int best = i;
+    for (int j = i + 1; j < 4; ++j) {
+      if (float_order_key(w[j]) < float_order_key(w[best])) best = j;
+    }
+    if (best != i) {
+      float tw = w[i]; w[i] = w[best]; w[best] = tw;
+      for (int r_i = 0; r_i < 4; ++r_i) {
+        float tv = v[r_i][i];
+        v[r_i][i] = v[r_i][best];
+        v[r_i][best] = tv;
+      }
+    }
+  }
+
+  // Write row-major eigenvectors V (columns = eigenvectors) and eigenvalues w.
+  for (int i = 0; i < 4; ++i) {
+    w_out[w_base + i] = w[i];
+    for (int j = 0; j < 4; ++j) {
+      v_out[a_base + i * 4 + j] = v[i][j];
+    }
+  }
+}
+)MSL";
+  return src;
+}
+
+MTL::ComputePipelineState* EnsureEigh4x4PsoCompiled(mx::Stream s) {
+  static std::once_flag once;
+  static MTL::ComputePipelineState* pso = nullptr;
+  std::call_once(once, [s]() {
+    pso = GetOrCompileKernel(s, "metaljax_eigh4x4_f32_v2",
+                             GetEigh4x4MslSource(), "eigh_sym_4x4_f32",
+                             mx::MathMode::Safe);
+  });
+  if (!pso) {
+    pso = GetOrCompileKernel(s, "metaljax_eigh4x4_f32_v2",
+                             GetEigh4x4MslSource(), "eigh_sym_4x4_f32",
+                             mx::MathMode::Safe);
+  }
+  return pso;
+}
+
+class Eigh4x4MetalPrimitive : public ZeroCopyPrimitive {
+ public:
+  Eigh4x4MetalPrimitive(mx::Stream s, Eigh4x4Params p)
+      : ZeroCopyPrimitive(s), p_(p) {}
+
+  void eval_gpu(const std::vector<mx::array>& inputs,
+                std::vector<mx::array>& outputs) override {
+    AllocateOutputs(outputs);
+    if (p_.batch == 0u) return;
+    auto& enc = mx::metal::get_command_encoder(stream());
+    auto* pso = EnsureEigh4x4PsoCompiled(stream());
+    SetPso(enc, pso);
+    enc.set_input_array(inputs[0], 0);
+    enc.set_output_array(outputs[0], 1);
+    enc.set_output_array(outputs[1], 2);
+    SetBytes(enc, &p_, sizeof(p_), 3);
+    const unsigned long tg = std::min<unsigned long>(32ul, p_.batch);
+    const unsigned long grid = (static_cast<unsigned long>(p_.batch) + tg - 1ul) / tg;
+    DispatchThreadgroups(enc, grid, 1ul, 1ul, tg, 1ul, 1ul);
+  }
+
+  const char* name() const override { return "MetalEigh4x4F32"; }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    const auto* o = dynamic_cast<const Eigh4x4MetalPrimitive*>(&other);
+    return o && p_.batch == o->p_.batch && p_.lower == o->p_.lower;
+  }
+
+ private:
+  Eigh4x4Params p_;
+};
+
+bool CanUseEigh4x4Metal(const HostLinalgCall& call,
+                        const std::vector<mx::array>& ins,
+                        int64_t* out_batch) {
+  if (!M10DeSyncEnvEnabled() || call.kind != HostLinalg::kEigh) return false;
+  if (ins.empty() || ins[0].dtype() != mx::float32 || ins[0].ndim() < 2) {
+    return false;
+  }
+  const auto& s = ins[0].shape();
+  if (s[s.size() - 2] != 4 || s[s.size() - 1] != 4) return false;
+  const int64_t batch = FlatBatch(ins[0], 2);
+  if (batch < 0 || batch > 1024) return false;
+  if (call.results.size() < 2) return false;
+  if (call.results[0].dtype != mx::float32 ||
+      call.results[1].dtype != mx::float32) {
+    return false;
+  }
+  if (Numel(call.results[0].shape) != batch * 16 ||
+      Numel(call.results[1].shape) != batch * 4) {
+    return false;
+  }
+  for (size_t i = 2; i < call.results.size(); ++i) {
+    if (call.results[i].dtype != mx::int32) return false;
+  }
+  if (!mx::metal::is_available()) return false;
+  *out_batch = batch;
+  return true;
+}
+
+std::vector<mx::array> RunEigh4x4Metal(const HostLinalgCall& call,
+                                       const mx::array& a_in,
+                                       int64_t batch) {
+  mx::Shape v_shp, w_shp;
+  for (auto d : call.results[0].shape) v_shp.push_back(static_cast<mx::ShapeElem>(d));
+  for (auto d : call.results[1].shape) w_shp.push_back(static_cast<mx::ShapeElem>(d));
+  std::vector<mx::array> res;
+  res.reserve(call.results.size());
+  if (batch == 0) {
+    res.push_back(mx::zeros(v_shp, mx::float32));
+    res.push_back(mx::zeros(w_shp, mx::float32));
+  } else {
+    mx::array a = mx::contiguous(a_in);
+    const mx::Stream gpu_stream = mx::default_stream(mx::Device::gpu);
+    // Pre-compile PSO synchronously before returning the first lazy array so
+    // an async_eval can never hit a first-time Metal compile failure.
+    (void)EnsureEigh4x4PsoCompiled(gpu_stream);
+    Eigh4x4Params p{static_cast<uint32_t>(batch), call.lower ? 1u : 0u};
+    auto out = mx::array::make_arrays(
+        {v_shp, w_shp}, {mx::float32, mx::float32},
+        std::make_shared<Eigh4x4MetalPrimitive>(gpu_stream, p),
+        {a});
+    res.push_back(std::move(out[0]));
+    res.push_back(std::move(out[1]));
+  }
+  for (size_t i = 2; i < call.results.size(); ++i) {
+    mx::Shape extra_shp;
+    for (auto d : call.results[i].shape) {
+      extra_shp.push_back(static_cast<mx::ShapeElem>(d));
+    }
+    res.push_back(mx::zeros(extra_shp, call.results[i].dtype));
+  }
+  return res;
+}
+
 }  // namespace
 
 HostFn MakeHostLinalg(HostLinalgCall call) {
@@ -1142,6 +1511,10 @@ HostFn MakeHostLinalg(HostLinalgCall call) {
              -> std::vector<mx::array> {
     if (ins.empty())
       throw std::runtime_error("metaljax: a host linalg call with no operands");
+    int64_t batch_4x4 = 0;
+    if (CanUseEigh4x4Metal(call, ins, &batch_4x4)) {
+      return RunEigh4x4Metal(call, ins[0], batch_4x4);
+    }
     // f16/bf16 compute in f32 and cast back on the way out (`_np_in`).
     const bool cplx = is_complex(ins[0].dtype());
     return cplx ? Run<C>(call, mx::complex64, ins)

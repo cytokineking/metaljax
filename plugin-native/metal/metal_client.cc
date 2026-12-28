@@ -34,9 +34,22 @@ Licensed under the Apache License, Version 2.0.
 #include "metal/metal_buffer.h"
 #include "metal/metal_dtypes.h"
 #include "metal/metal_executable.h"
+#include "metal/metal_lowercache.h"
 #include "metal/metal_lowering.h"
 #include "metal/metal_stream.h"
+#include "runtime/evo_post_op.h"
+#include "runtime/evo_trunk_metal.h"
 #include "runtime/flash_tri_attn.h"
+#include "runtime/ipa_metal.h"
+#include "runtime/m4_hooks.h"
+#include "runtime/m5_hooks.h"
+#include "runtime/m6_hooks.h"
+#include "runtime/m7_hooks.h"
+#include "runtime/m8_hooks.h"
+#include "runtime/m9_hooks.h"
+#include "runtime/m10_hooks.h"
+#include "runtime/pair_transition.h"
+#include "runtime/tri_mul.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlx/mlx.h"
 #include "xla/layout.h"
@@ -501,10 +514,61 @@ __attribute__((visibility("default"))) size_t metaljax_get_peak_memory() {
 //                  direct-pack4 QKVG Flash backward)
 //   bit 9 (0x200): fbc7.2 fused Evoformer post-op kernels (drop_res_add,
 //                  gate_drop_res_add, fused_res_ln)
+//   bit 10 (0x400): reserved / skipped (legacy fbc7.2.2)
+//   bit 11 (0x800): fbc8 fused drop_res_add_ln & gate_drop_res_add_ln (M2-1a)
+//   bit 12 (0x1000): fbc8 TriMul v2 (fused PG4 + TriMul + LN + nosave) (M2-2)
+//   bit 13 (0x2000): fbc8 fused PairTransition + residual add (M2-1b)
+//   bit 14 (0x4000): fbc9 native Metal Evoformer trunk T0 spike (M3-0)
+//   bit 15 (0x8000): fbc10 differentiable native Metal Evoformer trunk (M3-1/M3-2)
+//   bit 16 (0x10000): fbc10 native Metal Flash IPA (M3-3)
+//   bit 17 (0x20000): fbc10 KV-only Flash TriAttn & fused QKV+gate bwd (M3-4)
+//   bit 18 (0x40000): fbc11 governor-aware trunk, compact dropout masks, T4 pruning, KV-only T0 (M4-1/M4-2)
+//   bit 19 (0x80000): fbc11 B7_lin & fused TriMul out/gate+post-op fwd/bwd (M4-3)
+//   bit 20 (0x100000): fbc11 raw-BF16 fused pair_layer_norm Flash-IPA (M4-4)
+//   bit 21 (0x200000): fbc12 fused NAX TriAttn out-proj + post-op (M5-3)
+//   bit 22 (0x400000): fbc12 fused IEEE-FP32 pair LN + attention_2d bias (M5-4)
+//   bit 23 (0x800000): Wave M6 T2.5_YT tape tier (M6-1, kCapT25YtTape)
+//   bit 24 (0x1000000): Wave M6 TriMul v3 static / rebuild / stats (M6-2, kCapTriMulV3Static)
+//   bit 25 (0x2000000): Wave M6 multi-warp Flash TriAttn (M6-3, kCapTriAttnMW)
+//   bit 26 (0x4000000): Wave M6 fused S<=2 MSACol2 / S<=4 MSARow / opm_fold (M6-6, kCapMsaS2Fused)
+//   bit 27 (0x8000000): Wave M7 monomer epilogue / T0 scratch (M7-1, kCapM7MonomerEpilogue)
+//   bit 28 (0x10000000): Wave M7 N_real compaction (M7-2, kCapM7NRealCompact)
+//   bit 29 (0x20000000): Wave M7 fused StructureModule loop (M7-3a, kCapM7StructModule)
+//   bit 30 (0x40000000): Wave M7 fused TemplatePairStack (M7-3b, kCapM7TemplateStack)
+//   bit 31 (0x80000000): metaljax_fbc_kernels_abi_v2() 64-bit export present (kCapAbiV2Ext)
+//   bit 32 (0x100000000ULL, abi_v2): Wave M7 direct encoder + tape arena (M7-4, kCapM7DirectArena)
+//   bit 33 (0x200000000ULL, abi_v2): Wave M7 lowering cache (M7-4, kCapM7LowerCache)
+//   bit 34 (0x400000000ULL, abi_v2): Wave M8 pool/governor + native RNG pack (M8-1, kCapM8PoolRng)
+//   bit 35 (0x800000000ULL, abi_v2): Wave M8 4H-coop TriAttn v2 (M8-2, kCapM8TriAttnV2)
+//   bit 36 (0x1000000000ULL, abi_v2): Wave M8 TriMul v3-Bwd + Post V3 (M8-3, kCapM8TriMulPostV3)
+//   bit 37 (0x2000000000ULL, abi_v2): Wave M8 TriAttn prep + tape diet + LowerCache (M8-4, kCapM8PrepTape)
+//   bit 38 (0x4000000000ULL, abi_v2): Wave M9 universal RAM-proportional governor (M9-1, kCapM9UniversalGov)
+//   bit 39 (0x8000000000ULL, abi_v2): Wave M9 strided KvOnlyCoopFwd + dkv SRAM Bwd v2 (M9-2, kCapM9TriAttnStridedAndDkvSram)
+//   bit 40 (0x10000000000ULL, abi_v2): Wave M9 static tensor_inline MPP PairTransition v2 (M9-3, kCapM9PairTransMppV2)
+//   bit 41 (0x20000000000ULL, abi_v2): Wave M9 budget-aware TemplatePairStack + NReal compact (M9-4, kCapM9CompactAndTplBudget)
+//   bit 42 (0x40000000000ULL, abi_v2): Wave M10 MPP Flash TriAttn bwd (M10-1, kCapM10TriAttnBwdMpp)
+//   bit 43 (0x80000000000ULL, abi_v2): Wave M10 exact MPP KvOnlyCoopFwd (M10-2, kCapM10KvCoopExactMpp)
+//   bit 44 (0x100000000000ULL, abi_v2): Wave M10 SLC-tuned MPP TriMul (M10-3, kCapM10TriMulSlcMpp)
+//   bit 45 (0x200000000000ULL, abi_v2): Wave M10 v4 MPP post-ops / epilogue (M10-4, kCapM10PostOpsV4Mpp)
+//   bit 46 (0x400000000000ULL, abi_v2): Wave M10 de-synced trunk + slim tape (M10-5, kCapM10DeSyncAndSlimTape)
+//   bit 47 (0x800000000000ULL, abi_v2): Wave M11 fused S=2 OPM, TemplatePairStack C=64/D=16, and M10-2/M10-3 P1 hardening (kCapM11Wave)
+constexpr uint64_t kCapM11Wave = (1ULL << 47);
 constexpr uint32_t kCapFbc6On2Dbias = 0x40u;
 constexpr uint32_t kCapFbc7NativeBatchedFfi = 0x80u;
 constexpr uint32_t kCapFbc7SuperKernels = 0x100u;
 constexpr uint32_t kCapFbc72EvoPostOp = 0x200u;
+constexpr uint32_t kCapFbc8DropResAddLn = 0x800u;
+constexpr uint32_t kCapFbc8TriMulV2 = 0x1000u;
+constexpr uint32_t kCapFbc8PairTransAddRes = 0x2000u;
+constexpr uint32_t kCapFbc9NativeTrunk = 0x4000u;
+constexpr uint32_t kCapFbc10EvoTrunkGrad = 0x8000u;
+constexpr uint32_t kCapFbc10FlashIpa = 0x10000u;
+constexpr uint32_t kCapFbc10FlashKvOnly = 0x20000u;
+constexpr uint32_t kCapFbc11GovernorTrunk = 0x40000u;
+constexpr uint32_t kCapFbc11TriMulOutPost = 0x80000u;
+constexpr uint32_t kCapFbc11FlashIpaFusedLn = 0x100000u;
+constexpr uint32_t kCapFbc12TriAttnOutPost = 0x200000u;
+constexpr uint32_t kCapFbc12IpaPairLnBias = 0x400000u;
 
 __attribute__((visibility("default"))) uint32_t metaljax_fbc_kernels_abi() {
   uint32_t caps = 0x1u | 0x4u;
@@ -519,6 +583,88 @@ __attribute__((visibility("default"))) uint32_t metaljax_fbc_kernels_abi() {
   }
   if (caps & 0x1u) {
     caps |= kCapFbc72EvoPostOp;
+  }
+  if (metaljax::EvoPostOpLnAvailable()) caps |= kCapFbc8DropResAddLn;
+  if (metaljax::TriMulV2Available()) caps |= kCapFbc8TriMulV2;
+  if (metaljax::PairTransitionAddResAvailable()) caps |= kCapFbc8PairTransAddRes;
+  if (metaljax::EvoTrunkT0Available()) caps |= kCapFbc9NativeTrunk;
+  if (metaljax::EvoTrunkGradAvailable()) caps |= kCapFbc10EvoTrunkGrad;
+  if (metaljax::FlashIpaAvailable()) caps |= kCapFbc10FlashIpa;
+  if (metaljax::FlashTriAttnKvOnlyAvailable()) caps |= kCapFbc10FlashKvOnly;
+  if (metaljax::EvoTrunkM4Available()) caps |= kCapFbc11GovernorTrunk;
+  if (metaljax::TriMulOutPostAvailable()) caps |= kCapFbc11TriMulOutPost;
+  if (metaljax::FlashIpaFusedLnAvailable()) caps |= kCapFbc11FlashIpaFusedLn;
+  if (metaljax::TriAttnOutPostAvailable()) caps |= kCapFbc12TriAttnOutPost;
+  if (metaljax::FlashIpaPairLnBiasAvailable()) caps |= kCapFbc12IpaPairLnBias;
+  if (metaljax::T25YtTapeAvailable()) caps |= metaljax::kCapT25YtTape;
+  if (metaljax::TriMulV3StaticAvailable()) caps |= metaljax::kCapTriMulV3Static;
+  if (metaljax::TriAttnMWAvailable()) caps |= metaljax::kCapTriAttnMW;
+  if (metaljax::MsaS2FusedAvailable()) caps |= metaljax::kCapMsaS2Fused;
+  if (metaljax::M7MonomerEpilogueAvailable()) {
+    caps |= static_cast<uint32_t>(metaljax::kCapM7MonomerEpilogue);
+  }
+  if (metaljax::M7NRealCompactAvailable()) {
+    caps |= static_cast<uint32_t>(metaljax::kCapM7NRealCompact);
+  }
+  if (metaljax::M7StructModuleAvailable()) {
+    caps |= static_cast<uint32_t>(metaljax::kCapM7StructModule);
+  }
+  if (metaljax::M7TemplateStackAvailable()) {
+    caps |= static_cast<uint32_t>(metaljax::kCapM7TemplateStack);
+  }
+  caps |= static_cast<uint32_t>(metaljax::kCapAbiV2Ext);
+  return caps;
+}
+
+__attribute__((visibility("default"))) uint64_t metaljax_fbc_kernels_abi_v2() {
+  uint64_t caps = static_cast<uint64_t>(metaljax_fbc_kernels_abi());
+  if (metaljax::M7DirectArenaAvailable()) {
+    caps |= metaljax::kCapM7DirectArena;
+  }
+  if (metaljax::M7LowerCacheAvailable()) {
+    caps |= metaljax::kCapM7LowerCache;
+  }
+  if (metaljax::M8PoolRngAvailable()) {
+    caps |= metaljax::kCapM8PoolRng;
+  }
+  if (metaljax::M8TriAttnV2Available()) {
+    caps |= metaljax::kCapM8TriAttnV2;
+  }
+  if (metaljax::M8TriMulPostV3Available()) {
+    caps |= metaljax::kCapM8TriMulPostV3;
+  }
+  if (metaljax::M8PrepTapeAvailable()) {
+    caps |= metaljax::kCapM8PrepTape;
+  }
+  if (metaljax::M9UniversalGovAvailable()) {
+    caps |= metaljax::kCapM9UniversalGov;
+  }
+  if (metaljax::M9TriAttnStridedAndDkvSramAvailable()) {
+    caps |= metaljax::kCapM9TriAttnStridedAndDkvSram;
+  }
+  if (metaljax::M9PairTransMppV2Available()) {
+    caps |= metaljax::kCapM9PairTransMppV2;
+  }
+  if (metaljax::M9CompactAndTplBudgetAvailable()) {
+    caps |= metaljax::kCapM9CompactAndTplBudget;
+  }
+  if (metaljax::M10TriAttnBwdMppAvailable()) {
+    caps |= metaljax::kCapM10TriAttnBwdMpp;
+  }
+  if (metaljax::M10KvCoopExactMppAvailable()) {
+    caps |= metaljax::kCapM10KvCoopExactMpp;
+  }
+  if (metaljax::M10TriMulSlcMppAvailable()) {
+    caps |= metaljax::kCapM10TriMulSlcMpp;
+  }
+  if (metaljax::M10PostOpsV4MppAvailable()) {
+    caps |= metaljax::kCapM10PostOpsV4Mpp;
+  }
+  if (metaljax::M10DeSyncAndSlimTapeAvailable()) {
+    caps |= metaljax::kCapM10DeSyncAndSlimTape;
+  }
+  if (metaljax::Metal4NaxAvailable()) {
+    caps |= kCapM11Wave;
   }
   return caps;
 }
@@ -831,7 +977,33 @@ MetalClient::CompileAndLoad(xla::MaybeOwningMlirModule module,
   }
   return std::make_unique<MetalLoadedExecutable>(
       this, devices_.front(), memory_spaces_.front(), std::move(lowered),
-      std::move(options), std::move(name));
+      std::move(options), std::move(name), metaljax_fbc_kernels_abi_v2());
+}
+
+absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
+MetalClient::LoadSerializedExecutable(absl::string_view serialized,
+                                      std::optional<xla::CompileOptions> options,
+                                      const xla::LoadOptions& load_options) {
+  (void)load_options;
+  xla::CompileOptions effective_options =
+      options.has_value() ? std::move(*options) : xla::CompileOptions{};
+  RETURN_IF_ERROR(effective_options.ApplyAllOptionOverrides());
+  const xla::ExecutableBuildOptions& build =
+      effective_options.executable_build_options;
+  if (build.num_replicas() != 1 || build.num_partitions() != 1) {
+    return absl::UnimplementedError(absl::StrCat(
+        "metaljax-native: one device only, asked for ", build.num_replicas(),
+        " replicas x ", build.num_partitions(), " partitions"));
+  }
+  const uint64_t caps_v2 = metaljax_fbc_kernels_abi_v2();
+  ASSIGN_OR_RETURN(
+      DeserializedLoweredCache loaded,
+      LoadSerializedExecutableImpl(serialized, caps_v2,
+                                   &RebuildLoweredFromStablehlo));
+  std::string name = loaded.name.empty() ? "main" : std::move(loaded.name);
+  return std::make_unique<MetalLoadedExecutable>(
+      this, devices_.front(), memory_spaces_.front(), std::move(loaded.lowered),
+      std::move(effective_options), std::move(name), caps_v2);
 }
 
 absl::StatusOr<xla::Layout> MetalClient::GetDefaultLayout(

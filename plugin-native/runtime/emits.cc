@@ -17,9 +17,14 @@
 #include "mla.h"
 #include "evo_attention.h"
 #include "evo_post_op.h"
+#include "evo_trunk_metal.h"
 #include "flash_tri_attn.h"
 #include "haiku_ln.h"
+#include "ipa_metal.h"
+#include "m8_hooks.h"
 #include "pair_transition.h"
+#include "struct_module_metal.h"
+#include "template_pair_stack.h"
 #include "threefry.h"
 #include "tri_mul.h"
 
@@ -431,6 +436,489 @@ bool Program::step_emit(const Entry& e,
       if (e.ins.size() >= 5) xs.push_back(in(4));
       auto out = FusedResLnBackward(xs, eps);
       env[e.outs[0]] = out[0];
+      break;
+    }
+    case kFusedDropResAddLnFwd: {
+      int bcast_mode = at.size() >= 1 ? static_cast<int>(at[0]) : 0;
+      bool has_bias = at.size() >= 2 ? (at[1] != 0) : true;
+      bool has_ln_offset = at.size() >= 3 ? (at[2] != 0) : true;
+      auto out = FusedDropResAddLnForward(
+          {in(0), in(1), in(2), in(3), in(4), in(5), in(6), in(7)},
+          bcast_mode, has_bias, has_ln_offset);
+      env[e.outs[0]] = out[0];
+      env[e.outs[1]] = out[1];
+      break;
+    }
+    case kFusedDropResAddLnBwd: {
+      int bcast_mode = at.size() >= 1 ? static_cast<int>(at[0]) : 0;
+      bool has_bias = at.size() >= 2 ? (at[1] != 0) : true;
+      bool need_param_grads = at.size() >= 3 ? (at[2] != 0) : false;
+      auto out = FusedDropResAddLnBackward(
+          {in(0), in(1), in(2), in(3), in(4), in(5), in(6)},
+          bcast_mode, has_bias, need_param_grads);
+      env[e.outs[0]] = out[0];
+      env[e.outs[1]] = out[1];
+      break;
+    }
+    case kFusedGateDropResAddLnFwd: {
+      int bcast_mode = at.size() >= 1 ? static_cast<int>(at[0]) : 0;
+      bool has_bias = at.size() >= 2 ? (at[1] != 0) : true;
+      bool has_gate_bias = at.size() >= 3 ? (at[2] != 0) : true;
+      bool has_ln_offset = at.size() >= 4 ? (at[3] != 0) : true;
+      auto out = FusedGateDropResAddLnForward(
+          {in(0), in(1), in(2), in(3), in(4), in(5), in(6), in(7), in(8), in(9)},
+          bcast_mode, has_bias, has_gate_bias, has_ln_offset);
+      env[e.outs[0]] = out[0];
+      env[e.outs[1]] = out[1];
+      break;
+    }
+    case kFusedGateDropResAddLnBwd: {
+      int bcast_mode = at.size() >= 1 ? static_cast<int>(at[0]) : 0;
+      bool has_bias = at.size() >= 2 ? (at[1] != 0) : true;
+      bool has_gate_bias = at.size() >= 3 ? (at[2] != 0) : true;
+      bool need_param_grads = at.size() >= 4 ? (at[3] != 0) : false;
+      auto out = FusedGateDropResAddLnBackward(
+          {in(0), in(1), in(2), in(3), in(4), in(5), in(6), in(7), in(8), in(9),
+           in(10)},
+          bcast_mode, has_bias, has_gate_bias, need_param_grads);
+      env[e.outs[0]] = out[0];
+      env[e.outs[1]] = out[1];
+      env[e.outs[2]] = out[2];
+      break;
+    }
+    case kPairTransitionAddResFwd: {
+      bool need_mask = at.empty() ? true : (at[0] != 0);
+      auto out = PairTransitionAddResForward(
+          {in(0), in(1), in(2), in(3), in(4), in(5)}, need_mask);
+      if (out.size() != e.outs.size()) {
+        throw std::runtime_error(
+            "pair_transition_addres_fwd output arity mismatch");
+      }
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kPairTransitionAddResBwd: {
+      bool need_weight_grads = at.size() >= 1 ? (at[0] != 0) : false;
+      bool emit_weight_grad_slots = (e.outs.size() == 5);
+      auto out = PairTransitionAddResBackward(
+          {in(0), in(1), in(2), in(3), in(4)},
+          need_weight_grads, emit_weight_grad_slots);
+      if (out.size() != e.outs.size()) {
+        throw std::runtime_error(
+            "pair_transition_addres_bwd output arity mismatch");
+      }
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kTriMulV2OutFwd:
+    case kTriMulV2InFwd:
+    case kTriMulV2OutFwdNosave:
+    case kTriMulV2InFwdNosave: {
+      bool has_b_pg4 = at.size() >= 1 ? (at[0] != 0) : true;
+      bool has_ln_offset = at.size() >= 2 ? (at[1] != 0) : true;
+      float eps = 1e-5f;
+      if (at.size() >= 3) {
+        uint32_t bits = static_cast<uint32_t>(at[2]);
+        std::memcpy(&eps, &bits, sizeof(float));
+      }
+      bool at_4d = at.size() >= 4 ? (at[3] != 0) : false;
+      bool incoming = (e.op == kTriMulV2InFwd || e.op == kTriMulV2InFwdNosave);
+      bool nosave =
+          (e.op == kTriMulV2OutFwdNosave || e.op == kTriMulV2InFwdNosave);
+      auto out = TriMulV2Forward(
+          {in(0), in(1), in(2), in(3), in(4), in(5)},
+          incoming, has_b_pg4, has_ln_offset, eps, nosave);
+      if (out.size() != e.outs.size()) {
+        throw std::runtime_error("tri_mul_v2_fwd output arity mismatch");
+      }
+      if (!nosave && at_4d && out.size() >= 4 && out[0].ndim() == 4) {
+        const int T = out[0].shape(0);
+        const int N = out[0].shape(1);
+        const int C = out[0].shape(3);
+        out[1] = mx::reshape(out[1], {T, C, N, N});
+        out[2] = mx::reshape(out[2], {T, C, N, N});
+        out[3] = mx::reshape(out[3], {T, C, N, N});
+      }
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kTriMulV2OutBwd:
+    case kTriMulV2InBwd: {
+      bool has_b_pg4 = at.size() >= 1 ? (at[0] != 0) : true;
+      float eps = 1e-5f;
+      if (at.size() >= 2) {
+        uint32_t bits = static_cast<uint32_t>(at[1]);
+        std::memcpy(&eps, &bits, sizeof(float));
+      }
+      auto out = TriMulV2Backward(
+          {in(0), in(1), in(2), in(3), in(4), in(5), in(6), in(7), in(8), in(9)},
+          e.op == kTriMulV2InBwd, has_b_pg4, eps);
+      env[e.outs[0]] = out[0];
+      break;
+    }
+    case kEvoTrunkT0Fwd: {
+      int64_t num_blocks = at.size() >= 1 ? at[0] : 48;
+      float dropout_rate_msa = 0.0f;
+      float dropout_rate_pair = 0.0f;
+      if (at.size() >= 2) {
+        uint32_t bits = static_cast<uint32_t>(at[1]);
+        std::memcpy(&dropout_rate_msa, &bits, sizeof(float));
+      }
+      if (at.size() >= 3) {
+        uint32_t bits = static_cast<uint32_t>(at[2]);
+        std::memcpy(&dropout_rate_pair, &bits, sizeof(float));
+      }
+      bool use_dropout = at.size() >= 4 ? (at[3] != 0) : false;
+      float eps = 1e-5f;
+      if (at.size() >= 5) {
+        uint32_t bits = static_cast<uint32_t>(at[4]);
+        std::memcpy(&eps, &bits, sizeof(float));
+      }
+      bool pair_only = at.size() >= 6 ? (at[5] != 0) : false;
+      bool opm_first = at.size() >= 7 ? (at[6] != 0) : true;
+      std::vector<mx::array> xs = {in(0), in(1), in(2), in(3),
+                                   in(4), in(5), in(6)};
+      std::vector<mx::array> out;
+      if (e.ins.size() >= 8) {
+        xs.push_back(in(7));
+        out = EvoTrunkT0Forward(xs, num_blocks, dropout_rate_msa,
+                                dropout_rate_pair, use_dropout, eps,
+                                pair_only, opm_first);
+      } else if (pair_only || !opm_first) {
+        out = EvoTrunkT0Forward(xs, num_blocks, dropout_rate_msa,
+                                dropout_rate_pair, use_dropout, eps,
+                                pair_only, opm_first);
+      } else {
+        out = EvoTrunkT0Forward(xs, num_blocks, dropout_rate_msa,
+                                dropout_rate_pair, use_dropout, eps);
+      }
+      env[e.outs[0]] = out[0];
+      env[e.outs[1]] = out[1];
+      break;
+    }
+    case kEvoTrunkGradFwd: {
+      int64_t num_blocks = at.size() >= 1 ? at[0] : 48;
+      int requested_tier = at.size() >= 2 ? static_cast<int>(at[1]) : 255;
+      bool pair_only = at.size() >= 3 ? (at[2] != 0) : false;
+      bool opm_first = at.size() >= 4 ? (at[3] != 0) : true;
+      bool consume_once = at.size() >= 5 ? (at[4] != 0) : true;
+      float dropout_rate_msa = 0.0f;
+      float dropout_rate_pair = 0.0f;
+      float eps = 1e-5f;
+      if (at.size() >= 6) {
+        uint32_t bits = static_cast<uint32_t>(at[5]);
+        std::memcpy(&dropout_rate_msa, &bits, sizeof(float));
+      }
+      if (at.size() >= 7) {
+        uint32_t bits = static_cast<uint32_t>(at[6]);
+        std::memcpy(&dropout_rate_pair, &bits, sizeof(float));
+      }
+      if (at.size() >= 8) {
+        uint32_t bits = static_cast<uint32_t>(at[7]);
+        std::memcpy(&eps, &bits, sizeof(float));
+      }
+      auto out = EvoTrunkGradForward(
+          {in(0), in(1), in(2), in(3), in(4), in(5), in(6), in(7)},
+          num_blocks, requested_tier, pair_only, opm_first, consume_once,
+          dropout_rate_msa, dropout_rate_pair, eps);
+      if (out.size() != e.outs.size()) {
+        throw std::runtime_error("evo_trunk_grad_fwd output arity mismatch");
+      }
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kEvoTrunkGradBwd: {
+      int64_t num_blocks = at.size() >= 1 ? at[0] : 48;
+      bool pair_only = at.size() >= 2 ? (at[1] != 0) : false;
+      bool opm_first = at.size() >= 3 ? (at[2] != 0) : true;
+      float dropout_rate_msa = 0.0f;
+      float dropout_rate_pair = 0.0f;
+      float eps = 1e-5f;
+      if (at.size() >= 4) {
+        uint32_t bits = static_cast<uint32_t>(at[3]);
+        std::memcpy(&dropout_rate_msa, &bits, sizeof(float));
+      }
+      if (at.size() >= 5) {
+        uint32_t bits = static_cast<uint32_t>(at[4]);
+        std::memcpy(&dropout_rate_pair, &bits, sizeof(float));
+      }
+      if (at.size() >= 6) {
+        uint32_t bits = static_cast<uint32_t>(at[5]);
+        std::memcpy(&eps, &bits, sizeof(float));
+      }
+      auto out = EvoTrunkGradBackward(
+          {in(0), in(1), in(2), in(3), in(4), in(5), in(6), in(7), in(8)},
+          num_blocks, pair_only, opm_first, dropout_rate_msa,
+          dropout_rate_pair, eps);
+      if (out.size() != e.outs.size()) {
+        throw std::runtime_error("evo_trunk_grad_bwd output arity mismatch");
+      }
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kEvoTrunkReleaseTape: {
+      auto out = EvoTrunkReleaseTape(in(0));
+      env[e.outs[0]] = out[0];
+      break;
+    }
+    case kFlashIpaFwd: {
+      int num_heads = static_cast<int>(at[0]);
+      int c_scalar = static_cast<int>(at[1]);
+      int num_qk_points = static_cast<int>(at[2]);
+      int num_v_points = static_cast<int>(at[3]);
+      float w_c = 1.0f;
+      float w_l = 1.0f;
+      if (at.size() >= 5) {
+        uint32_t bits = static_cast<uint32_t>(at[4]);
+        std::memcpy(&w_c, &bits, sizeof(float));
+      }
+      if (at.size() >= 6) {
+        uint32_t bits = static_cast<uint32_t>(at[5]);
+        std::memcpy(&w_l, &bits, sizeof(float));
+      }
+      std::vector<mx::array> xs;
+      xs.reserve(10);
+      for (size_t i = 0; i < 10; ++i) xs.push_back(in(i));
+      auto out = FlashIpaForward(xs, num_heads, c_scalar, num_qk_points,
+                                 num_v_points, w_c, w_l);
+      if (out.size() != e.outs.size()) {
+        throw std::runtime_error("flash_ipa_fwd output arity mismatch");
+      }
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kFlashIpaBwd: {
+      int num_heads = static_cast<int>(at[0]);
+      int c_scalar = static_cast<int>(at[1]);
+      int num_qk_points = static_cast<int>(at[2]);
+      int num_v_points = static_cast<int>(at[3]);
+      float w_c = 1.0f;
+      float w_l = 1.0f;
+      if (at.size() >= 5) {
+        uint32_t bits = static_cast<uint32_t>(at[4]);
+        std::memcpy(&w_c, &bits, sizeof(float));
+      }
+      if (at.size() >= 6) {
+        uint32_t bits = static_cast<uint32_t>(at[5]);
+        std::memcpy(&w_l, &bits, sizeof(float));
+      }
+      std::vector<mx::array> xs;
+      xs.reserve(14);
+      for (size_t i = 0; i < 14; ++i) xs.push_back(in(i));
+      auto out = FlashIpaBackward(xs, num_heads, c_scalar, num_qk_points,
+                                  num_v_points, w_c, w_l);
+      if (out.size() != e.outs.size()) {
+        throw std::runtime_error("flash_ipa_bwd output arity mismatch");
+      }
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kFlashIpaFusedLnFwd: {
+      int num_heads = static_cast<int>(at[0]);
+      int c_scalar = static_cast<int>(at[1]);
+      int num_qk_points = static_cast<int>(at[2]);
+      int num_v_points = static_cast<int>(at[3]);
+      float w_c = 1.0f;
+      float w_l = 1.0f;
+      if (at.size() >= 5) {
+        uint32_t bits = static_cast<uint32_t>(at[4]);
+        std::memcpy(&w_c, &bits, sizeof(float));
+      }
+      if (at.size() >= 6) {
+        uint32_t bits = static_cast<uint32_t>(at[5]);
+        std::memcpy(&w_l, &bits, sizeof(float));
+      }
+      std::vector<mx::array> xs;
+      xs.reserve(14);
+      for (size_t i = 0; i < 14; ++i) xs.push_back(in(i));
+      auto out = FlashIpaFusedLnForward(xs, num_heads, c_scalar, num_qk_points,
+                                        num_v_points, w_c, w_l);
+      if (out.size() != e.outs.size()) {
+        throw std::runtime_error("flash_ipa_fused_ln_fwd output arity mismatch");
+      }
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kFlashIpaFusedLnBwd: {
+      int num_heads = static_cast<int>(at[0]);
+      int c_scalar = static_cast<int>(at[1]);
+      int num_qk_points = static_cast<int>(at[2]);
+      int num_v_points = static_cast<int>(at[3]);
+      float w_c = 1.0f;
+      float w_l = 1.0f;
+      if (at.size() >= 5) {
+        uint32_t bits = static_cast<uint32_t>(at[4]);
+        std::memcpy(&w_c, &bits, sizeof(float));
+      }
+      if (at.size() >= 6) {
+        uint32_t bits = static_cast<uint32_t>(at[5]);
+        std::memcpy(&w_l, &bits, sizeof(float));
+      }
+      std::vector<mx::array> xs;
+      xs.reserve(18);
+      for (size_t i = 0; i < 18; ++i) xs.push_back(in(i));
+      auto out = FlashIpaFusedLnBackward(xs, num_heads, c_scalar, num_qk_points,
+                                         num_v_points, w_c, w_l);
+      if (out.size() != e.outs.size()) {
+        throw std::runtime_error("flash_ipa_fused_ln_bwd output arity mismatch");
+      }
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kFlashIpaPairLnBiasFwd: {
+      float eps = 1e-5f;
+      if (at.size() >= 1) {
+        uint32_t bits = static_cast<uint32_t>(at[0]);
+        std::memcpy(&eps, &bits, sizeof(float));
+      }
+      std::vector<mx::array> xs;
+      xs.reserve(5);
+      for (size_t i = 0; i < 5; ++i) xs.push_back(in(i));
+      auto out = FlashIpaPairLnBiasForward(xs, eps);
+      if (out.size() != e.outs.size()) {
+        throw std::runtime_error("flash_ipa_pair_ln_bias_fwd output arity mismatch");
+      }
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kFlashIpaPairLnBiasBwd: {
+      float eps = 1e-5f;
+      if (at.size() >= 1) {
+        uint32_t bits = static_cast<uint32_t>(at[0]);
+        std::memcpy(&eps, &bits, sizeof(float));
+      }
+      std::vector<mx::array> xs;
+      xs.reserve(7);
+      for (size_t i = 0; i < 7; ++i) xs.push_back(in(i));
+      auto out = FlashIpaPairLnBiasBackward(xs, eps);
+      if (out.size() != e.outs.size()) {
+        throw std::runtime_error("flash_ipa_pair_ln_bias_bwd output arity mismatch");
+      }
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kFlashTriAttnKvOnlyFwd:
+    case kFlashTriAttnKvOnlyFwdNosave: {
+      int num_heads = static_cast<int>(at[0]);
+      int head_dim = static_cast<int>(at[1]);
+      float scale = 0.0f;
+      if (at.size() >= 3) {
+        uint32_t bits = static_cast<uint32_t>(at[2]);
+        std::memcpy(&scale, &bits, sizeof(float));
+      }
+      bool save_lse = (e.op == kFlashTriAttnKvOnlyFwd);
+      if (at.size() >= 4) save_lse = (at[3] != 0);
+      auto out = FlashTriAttnKvOnlyForward(
+          {in(0), in(1), in(2), in(3), in(4), in(5), in(6)},
+          num_heads, head_dim, scale, save_lse);
+      if (out.size() != e.outs.size()) {
+        throw std::runtime_error(
+            "flash_tri_attn_kv_only_fwd output arity mismatch");
+      }
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kFlashTriAttnQkvFgBwd: {
+      int num_heads = static_cast<int>(at[0]);
+      int head_dim = static_cast<int>(at[1]);
+      float scale = 0.0f;
+      if (at.size() >= 3) {
+        uint32_t bits = static_cast<uint32_t>(at[2]);
+        std::memcpy(&scale, &bits, sizeof(float));
+      }
+      bool need_w_grads = at.size() >= 4 ? (at[3] != 0) : true;
+      auto out = FlashTriAttnQkvFusedGateBackward(
+          {in(0), in(1), in(2), in(3), in(4), in(5), in(6), in(7), in(8)},
+          num_heads, head_dim, scale, need_w_grads);
+      if (out.size() != e.outs.size()) {
+        throw std::runtime_error(
+            "flash_tri_attn_qkv_fg_bwd output arity mismatch");
+      }
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kStructModuleLoopFwd:
+    case kStructModuleLoopBwd: {
+      StructModuleAttrs attrs{};
+      auto f32_at = [&](size_t idx, float def) -> float {
+        if (at.size() <= idx) return def;
+        uint32_t bits = static_cast<uint32_t>(at[idx]);
+        float val = def;
+        std::memcpy(&val, &bits, sizeof(float));
+        return val;
+      };
+      if (at.size() >= 1) attrs.num_layer = at[0];
+      if (at.size() >= 2) attrs.num_heads = at[1];
+      if (at.size() >= 3) attrs.c_scalar = at[2];
+      if (at.size() >= 4) attrs.num_qk_points = at[3];
+      if (at.size() >= 5) attrs.num_v_points = at[4];
+      attrs.w_c = f32_at(5, attrs.w_c);
+      attrs.w_l = f32_at(6, attrs.w_l);
+      attrs.eps = f32_at(7, attrs.eps);
+      if (at.size() >= 9) attrs.flags = at[8];
+      std::vector<mx::array> xs;
+      xs.reserve(e.ins.size());
+      for (size_t i = 0; i < e.ins.size(); ++i) xs.push_back(in(i));
+      auto out = (e.op == kStructModuleLoopFwd)
+                     ? StructModuleLoopForward(xs, attrs)
+                     : StructModuleLoopBackward(xs, attrs);
+      if (out.size() != e.outs.size()) {
+        throw std::runtime_error(
+            e.op == kStructModuleLoopFwd
+                ? "struct_module_fwd output arity mismatch"
+                : "struct_module_bwd output arity mismatch");
+      }
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kTemplatePairStackFwd:
+    case kTemplatePairStackBwd: {
+      TemplateStackAttrs attrs{};
+      auto f32_at = [&](size_t idx, float def) -> float {
+        if (at.size() <= idx) return def;
+        uint32_t bits = static_cast<uint32_t>(at[idx]);
+        float val = def;
+        std::memcpy(&val, &bits, sizeof(float));
+        return val;
+      };
+      if (at.size() >= 1) attrs.num_blocks = at[0];
+      if (at.size() >= 2) attrs.num_heads = at[1];
+      if (at.size() >= 3) attrs.head_dim = at[2];
+      if (at.size() >= 4) attrs.c_t = at[3];
+      attrs.dropout_rate = f32_at(4, attrs.dropout_rate);
+      attrs.eps = f32_at(5, attrs.eps);
+      if (at.size() >= 7) attrs.flags = at[6];
+      std::vector<mx::array> xs;
+      xs.reserve(e.ins.size());
+      for (size_t i = 0; i < e.ins.size(); ++i) xs.push_back(in(i));
+      auto out = (e.op == kTemplatePairStackFwd)
+                     ? TemplatePairStackForward(xs, attrs)
+                     : TemplatePairStackBackward(xs, attrs);
+      if (out.size() != e.outs.size()) {
+        throw std::runtime_error(
+            e.op == kTemplatePairStackFwd
+                ? "template_pair_stack_fwd output arity mismatch"
+                : "template_pair_stack_bwd output arity mismatch");
+      }
+      for (size_t i = 0; i < out.size(); ++i) env[e.outs[i]] = out[i];
+      break;
+    }
+    case kPackEvoRngKeys: {
+      int num_blocks = at.size() >= 1 ? static_cast<int>(at[0]) : 48;
+      int num_subkeys_per_block = at.size() >= 2 ? static_cast<int>(at[1]) : 10;
+      if (e.outs.size() == 2) {
+        mx::array carry = mx::zeros({0}, mx::uint32);
+        mx::array packed = PackEvoRngKeysMetal(
+            in(0), num_blocks, num_subkeys_per_block, &carry);
+        env[e.outs[0]] = packed;
+        env[e.outs[1]] = carry;
+      } else if (e.outs.size() == 1) {
+        mx::array packed = PackEvoRngKeysMetal(
+            in(0), num_blocks, num_subkeys_per_block, nullptr);
+        env[e.outs[0]] = packed;
+      } else {
+        throw std::runtime_error("pack_evo_rng_keys output arity mismatch");
+      }
       break;
     }
     case kSdpa: {

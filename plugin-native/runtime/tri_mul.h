@@ -60,6 +60,37 @@ std::vector<mlx::core::array> TriMulPg4LnForward(
 std::vector<mlx::core::array> TriMulPg4LnBackward(
     const std::vector<mlx::core::array>& xs, bool incoming);
 
+// Runtime availability probe for TriMul v2 (fused PG4 + TriMul + CenterLN,
+// supporting C in {64, 128}, batched [T,N,N,C] & unbatched [N,N,C], and nosave).
+// Advertises kCapFbc8TriMulV2 = 0x1000 in metaljax_fbc_kernels_abi.
+// Stubbed false in M2-0 until M2-2 lands.
+bool TriMulV2Available();
+
+// TriMul v2 Forward:
+// xs = {normed [..., N, N, C_in], mask, w_pg4 [C_in, 4*C], b_pg4 [4*C],
+//       ln_scale [C], ln_offset [C]} (C in {64, 128}).
+// Returns: {y_ln [..., N, N, C]} when nosave=true, or
+//          {y_ln, at [T*C, N, N], bt [T*C, N, N], yt [T*C, N, N],
+//           ln_stats [..., N, N, 2] f32} when nosave=false.
+std::vector<mlx::core::array> TriMulV2Forward(
+    const std::vector<mlx::core::array>& xs,
+    bool incoming,
+    bool has_b_pg4 = true,
+    bool has_ln_offset = true,
+    float eps = 1e-5f,
+    bool nosave = false);
+
+// TriMul v2 Backward (d_normed only; matches tri_mul_pg4_ln_bwd convention):
+// xs = {dy_ln [..., N, N, C], normed [..., N, N, C_in], mask,
+//       w_pg4 [C_in, 4*C], b_pg4 [4*C], at, bt, yt, ln_scale [C],
+//       ln_stats [..., N, N, 2] f32}
+// Returns: {d_normed [..., N, N, C_in]}
+std::vector<mlx::core::array> TriMulV2Backward(
+    const std::vector<mlx::core::array>& xs,
+    bool incoming,
+    bool has_b_pg4 = true,
+    float eps = 1e-5f);
+
 }  // namespace metaljax
 
 #endif  // METALJAX_TRI_MUL_H_

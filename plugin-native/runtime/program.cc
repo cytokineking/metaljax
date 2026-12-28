@@ -13,11 +13,41 @@
 
 #include "program.h"
 
+#include <exception>
+
 #include <mlx/compile_impl.h>
+
+#include "evo_trunk_tape.h"
 
 namespace metaljax {
 
+// Defined in control.cc (keeps program.h unchanged).
+void ClearAsyncFlushWindows();
+void ForgetProgramProvenId(const Program* body);
+void AsyncFlushWindowGuardEnter();
+void AsyncFlushWindowGuardExit(bool unwinding) noexcept;
+bool TryEagerFlushAsyncKeep1(const std::vector<mx::array>& live,
+                             int64_t pending_bytes, bool* out_settled_sync);
+
 namespace {
+
+struct AsyncWindowScope {
+  bool active;
+  int uncaught_on_enter;
+  explicit AsyncWindowScope(bool enable)
+      : active(enable),
+        uncaught_on_enter(enable ? std::uncaught_exceptions() : 0) {
+    if (active) AsyncFlushWindowGuardEnter();
+  }
+  ~AsyncWindowScope() noexcept {
+    if (active) {
+      AsyncFlushWindowGuardExit(std::uncaught_exceptions() >
+                                uncaught_on_enter);
+    }
+  }
+  AsyncWindowScope(const AsyncWindowScope&) = delete;
+  AsyncWindowScope& operator=(const AsyncWindowScope&) = delete;
+};
 
 // interpreter._eager_flush: settle everything the environment still
 // holds. Only that needs to survive -- pruned intermediates are already
@@ -33,7 +63,17 @@ void eager_flush(const std::vector<std::optional<mx::array>>& env,
   const bool hard = g_cfg.flush_sync_every > 0 &&
                     g_stats.flushes % g_cfg.flush_sync_every == 0;
   if (hard) st.flushes++;
-  flush_eval(live, hard);
+  bool settled_sync = false;
+  if (hard) {
+    if (!TryEagerFlushAsyncKeep1(live, g_cfg.eager_flush_bytes,
+                                 &settled_sync)) {
+      flush_eval(live, true);
+      ClearAsyncFlushWindows();
+      settled_sync = true;
+    }
+  } else {
+    flush_eval(live, false);
+  }
   // "Frees" into MLX's CACHE, whose own limit is MLX's memory limit -- so an
   // eager phase whose traffic is many times its live set claims the traffic
   // unless something bounds the pool here. Something does, at exactly the
@@ -69,6 +109,10 @@ void eager_flush(const std::vector<std::optional<mx::array>>& env,
     // into the pool. Measured on the P28 swing probe, the phase-change flush
     // reads 399 MB here and 95 MB there. The rule's input is this one, so
     // this one is what a flight log has to show.
+    // Keep P28 live-set watermarks populated even when the flush runs async;
+    // skipping observe_live collapses flush_bound to the 2 GiB floor at
+    // N=1024 and causes heavy pool thrashing (+578 ms GPU idle).
+    (void)settled_sync;
     live_now = static_cast<int64_t>(mx::get_active_memory());
     st.observe_live(live_now);
     bound = flush_bound(cache_before, st);
@@ -136,6 +180,7 @@ Program::Program(int num_slots, int num_args)
 }
 
 Program::~Program() {
+  ForgetProgramProvenId(this);
   // MLX keeps a compiled graph per id for as long as nobody erases it.
   for (const auto& kv : compiled_) mx::detail::compile_erase(kv.second.id);
 }
@@ -192,6 +237,7 @@ std::vector<mx::array> Program::run(std::vector<mx::array> inputs) {
     // one, and a waiter on `lock_` that held the GIL would deadlock
     // against the recovery paths, which reacquire it through g_gc_hook.
     std::lock_guard<std::mutex> guard(lock_);
+    EvoTrunkTapeExecScope tape_scope;
     t_msl_pending.clear();
     outs = run_recovering(inputs);
     settle_msl(inputs, outs);
@@ -273,6 +319,7 @@ std::vector<mx::array> Program::interpret(const std::vector<mx::array>& inputs,
                                           bool in_trace) {
   if (static_cast<int>(inputs.size()) != nargs_)
     throw std::invalid_argument("tape: wrong number of inputs");
+  AsyncWindowScope window_scope(!in_trace);
   std::vector<std::optional<mx::array>> env(nslots_);
   for (size_t i = 0; i < inputs.size(); i++) env[i] = inputs[i];
   // interpreter.run_block's byte-denominated safety net: once this much
